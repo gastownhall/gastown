@@ -61,6 +61,10 @@ func runStatusLine(cmd *cobra.Command, args []string) error {
 		}
 	}
 
+	// Already-configured sessions keep calling this command until their option is rewritten.
+	if tmux.StatusLineDisabled() {
+		return nil
+	}
 	t := tmux.NewTmux()
 
 	// Get session environment
