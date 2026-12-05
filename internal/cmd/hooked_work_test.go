@@ -123,3 +123,26 @@ func TestActiveWorkMergeBeadListsDedupeAndSort(t *testing.T) {
 		t.Fatalf("duplicate should keep primary issue, got title %q", got[2].Title)
 	}
 }
+
+func TestAssigneeAliasesCoverBothTownLevelSpellings(t *testing.T) {
+	cases := map[string][]string{
+		"deacon":       {"deacon", "deacon/"},
+		"deacon/":      {"deacon/", "deacon"},
+		"mayor":        {"mayor", "mayor/"},
+		"mayor/":       {"mayor/", "mayor"},
+		"roix/witness": {"roix/witness"},
+		"deacon/boot":  {"deacon/boot"},
+		"":             {""},
+	}
+	for assignee, want := range cases {
+		got := assigneeAliases(assignee)
+		if len(got) != len(want) {
+			t.Fatalf("assigneeAliases(%q) = %v, want %v", assignee, got, want)
+		}
+		for i := range want {
+			if got[i] != want[i] {
+				t.Fatalf("assigneeAliases(%q) = %v, want %v", assignee, got, want)
+			}
+		}
+	}
+}
