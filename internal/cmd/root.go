@@ -189,9 +189,13 @@ func isRoleCommand(cmd *cobra.Command) bool {
 	return false
 }
 
+// isDoneCommand reports whether cmd is the top-level `gt done` command (or one
+// of its subcommands). It must not match other commands that happen to be
+// named "done" (`gt dog done`, `gt mol step done`, `gt wl done`): those are not
+// polecat-only and must not run the polecat worktree ownership check.
 func isDoneCommand(cmd *cobra.Command) bool {
 	for c := cmd; c != nil; c = c.Parent() {
-		if c.Name() == "done" {
+		if c.Name() == "done" && c.Parent() != nil && !c.Parent().HasParent() {
 			return true
 		}
 	}

@@ -376,3 +376,14 @@ func doneGuardGitOutput(t *testing.T, dir string, args ...string) string {
 	}
 	return string(output)
 }
+
+func TestIsDoneCommandIgnoresNestedDoneSubcommands(t *testing.T) {
+	if !isDoneInvocation([]string{"done"}) {
+		t.Fatalf("gt done should be treated as the polecat done command")
+	}
+	for _, args := range [][]string{{"dog", "done"}, {"mol", "step", "done"}, {"wl", "done"}} {
+		if isDoneInvocation(args) {
+			t.Fatalf("gt %v must not be treated as the polecat done command", args)
+		}
+	}
+}
