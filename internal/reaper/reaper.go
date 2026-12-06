@@ -221,6 +221,32 @@ func parentExcludeJoin(dbName string) (joinClause, whereCondition string) {
 
 const openWispStatusWhere = "w.status IN ('open', 'hooked', 'in_progress')"
 
+// reapProtectedTypes are wisp issue types the wisp reaper never closes,
+// whatever their age. Agent, rig and role beads are persistent identities that
+// beads may store in the wisps table (infra types); merge requests are owned by
+// the refinery, and closing an open one silently drops submitted work from the
+// merge queue.
+const reapProtectedTypes = "'agent', 'rig', 'role', 'merge-request'"
+
+// reapProtectedLabels mark wisps the wisp reaper never closes. Current agent
+// beads and merge requests are type=task and are identified only by their
+// gt:agent / gt:merge-request label, so the type check alone misses them.
+// gt:keep and gt:standing-orders mirror the AutoClose opt-out labels.
+const reapProtectedLabels = "'gt:agent', 'gt:rig', 'gt:role', 'gt:merge-request', 'gt:keep', 'gt:standing-orders'"
+
+// reapProtectedLabelJoin is a LEFT JOIN anti-join (see parentExcludeJoin,
+// gt-jd1z) used with reapProtectedWhere to exclude protected wisps.
+const reapProtectedLabelJoin = `LEFT JOIN (
+		SELECT DISTINCT wl.issue_id FROM wisp_labels wl
+		WHERE wl.label IN (` + reapProtectedLabels + `)
+	) protected_label ON protected_label.issue_id = w.id`
+
+// reapProtectedWhere excludes protected wisps by type and label. It must be
+// paired with reapProtectedLabelJoin, and every wisp selection that feeds an
+// UPDATE in closeWispsInBatches must use it so Scan, dry-run and real Reap
+// agree.
+const reapProtectedWhere = "w.issue_type NOT IN (" + reapProtectedTypes + ") AND protected_label.issue_id IS NULL"
+
 // closedMoleculeStepSubquery selects step-wisps whose parent molecule has already closed.
 // wisp_dependencies.issue_id is the child; depends_on_wisp_id is the parent molecule.
 const closedMoleculeStepSubquery = `
@@ -317,20 +343,21 @@ func Scan(db *sql.DB, dbName string, maxAge, purgeAge, mailDeleteAge, staleIssue
 	moleculeStepExcludeJoin := closedMoleculeStepExcludeJoin("closed_molecule_step")
 
 	moleculeStepQuery := fmt.Sprintf(
-		"SELECT COUNT(*) FROM wisps w %s WHERE %s AND w.issue_type != 'agent'",
-		moleculeStepJoin, openWispStatusWhere)
+		"SELECT COUNT(*) FROM wisps w %s %s WHERE %s AND %s",
+		moleculeStepJoin, reapProtectedLabelJoin, openWispStatusWhere, reapProtectedWhere)
 	if err := db.QueryRowContext(ctx, moleculeStepQuery).Scan(&result.MoleculeStepCandidates); err != nil {
 		return nil, fmt.Errorf("count molecule step candidates: %w", err)
 	}
 
 	// Count reap candidates: open wisps past max_age with eligible parent status.
 	// Must match Reap() eligibility semantics exactly, including the exclusion of
-	// agent beads, otherwise scan can report candidates that reap will never close.
+	// protected wisps (reapProtectedWhere), otherwise scan can report candidates
+	// that reap will never close.
 	// Uses LEFT JOIN anti-pattern instead of correlated EXISTS to avoid O(n*m) cost (gt-jd1z).
 	// Closed-molecule steps are counted separately above and excluded here so counts stay disjoint.
 	reapQuery := fmt.Sprintf(
-		"SELECT COUNT(*) FROM wisps w %s %s WHERE %s AND w.created_at < ? AND w.issue_type != 'agent' AND %s AND closed_molecule_step.issue_id IS NULL",
-		parentJoin, moleculeStepExcludeJoin, openWispStatusWhere, parentWhere)
+		"SELECT COUNT(*) FROM wisps w %s %s %s WHERE %s AND w.created_at < ? AND %s AND %s AND closed_molecule_step.issue_id IS NULL",
+		parentJoin, moleculeStepExcludeJoin, reapProtectedLabelJoin, openWispStatusWhere, reapProtectedWhere, parentWhere)
 	if err := db.QueryRowContext(ctx, reapQuery, now.Add(-maxAge)).Scan(&result.ReapCandidates); err != nil {
 		return nil, fmt.Errorf("count reap candidates: %w", err)
 	}
@@ -355,28 +382,12 @@ func Scan(db *sql.DB, dbName string, maxAge, purgeAge, mailDeleteAge, staleIssue
 		// issues/labels table not on this server — skip mail count
 	}
 
-	// Count stale issue candidates.
+	// Count stale issue candidates with the exact AutoClose eligibility
+	// (autoCloseEligibleWhere), so scan never reports issues auto-close would
+	// refuse to close.
 	// Same caveat: issues/dependencies tables may live on a separate Dolt instance.
-	// Convoys excluded to mirror AutoClose (hq-jnap): convoy lifecycle is
-	// tracked-bead-status driven, never staleness driven.
-	staleQuery := `
-		SELECT COUNT(*) FROM issues i
-		WHERE i.status IN ('open', 'in_progress')
-		AND i.updated_at < ?
-		AND i.priority > 1
-		AND i.issue_type NOT IN ('epic', 'convoy')
-		AND i.id NOT IN (
-			SELECT DISTINCT d.issue_id FROM dependencies d
-			INNER JOIN issues dep ON d.depends_on_issue_id = dep.id
-			WHERE dep.status IN ('open', 'in_progress')
-		)
-		AND i.id NOT IN (
-			SELECT DISTINCT d.depends_on_issue_id FROM dependencies d
-			INNER JOIN issues blocker ON d.issue_id = blocker.id
-			WHERE d.depends_on_issue_id IS NOT NULL
-			AND blocker.status IN ('open', 'in_progress')
-		)`
-	if err := db.QueryRowContext(ctx, staleQuery, now.Add(-staleIssueAge)).Scan(&result.StaleCandidates); err != nil {
+	staleQuery := "SELECT COUNT(*) FROM issues i WHERE " + autoCloseEligibleWhere(dbName)
+	if err := db.QueryRowContext(ctx, staleQuery, now.Add(-staleIssueAge), now).Scan(&result.StaleCandidates); err != nil {
 		if !isTableNotFound(err) {
 			return nil, fmt.Errorf("count stale candidates: %w", err)
 		}
@@ -417,23 +428,23 @@ func Reap(db *sql.DB, dbName string, maxAge time.Duration, dryRun bool) (*ReapRe
 	parentJoin, parentWhere := parentExcludeJoin(dbName)
 	moleculeStepJoin := closedMoleculeStepJoin("closed_molecule_step")
 	moleculeStepExcludeJoin := closedMoleculeStepExcludeJoin("closed_molecule_step")
-	// Exclude agent beads (issue_type='agent') from reaping — they have persistent
-	// identity and should not be closed by the wisp reaper regardless of age.
+	// Exclude protected wisps (agent/rig/role identities, merge requests and
+	// opt-out labels, see reapProtectedWhere) from reaping regardless of age.
 	// Closed-molecule steps are closed immediately through a separate path, so stale
 	// max-age counts exclude them to keep dry-run and scan counts disjoint.
 	whereClause := fmt.Sprintf(
-		"%s AND w.created_at < ? AND w.issue_type != 'agent' AND %s AND closed_molecule_step.issue_id IS NULL", openWispStatusWhere, parentWhere)
+		"%s AND w.created_at < ? AND %s AND %s AND closed_molecule_step.issue_id IS NULL", openWispStatusWhere, reapProtectedWhere, parentWhere)
 
 	result := &ReapResult{Database: dbName, DryRun: dryRun}
 
 	if dryRun {
 		moleculeStepCountQuery := fmt.Sprintf(
-			"SELECT COUNT(*) FROM wisps w %s WHERE %s AND w.issue_type != 'agent'",
-			moleculeStepJoin, openWispStatusWhere)
+			"SELECT COUNT(*) FROM wisps w %s %s WHERE %s AND %s",
+			moleculeStepJoin, reapProtectedLabelJoin, openWispStatusWhere, reapProtectedWhere)
 		if err := db.QueryRowContext(ctx, moleculeStepCountQuery).Scan(&result.MoleculeStepsClosed); err != nil {
 			return nil, fmt.Errorf("dry-run molecule step count: %w", err)
 		}
-		countQuery := fmt.Sprintf("SELECT COUNT(*) FROM wisps w %s %s WHERE %s", parentJoin, moleculeStepExcludeJoin, whereClause)
+		countQuery := fmt.Sprintf("SELECT COUNT(*) FROM wisps w %s %s %s WHERE %s", parentJoin, moleculeStepExcludeJoin, reapProtectedLabelJoin, whereClause)
 		if err := db.QueryRowContext(ctx, countQuery, cutoff).Scan(&result.Reaped); err != nil {
 			return nil, fmt.Errorf("dry-run count: %w", err)
 		}
@@ -462,8 +473,8 @@ func Reap(db *sql.DB, dbName string, maxAge time.Duration, dryRun bool) (*ReapRe
 	}()
 
 	moleculeStepIDQuery := fmt.Sprintf(
-		"SELECT w.id FROM wisps w %s WHERE %s AND w.issue_type != 'agent' LIMIT %d",
-		moleculeStepJoin, openWispStatusWhere, DefaultBatchSize)
+		"SELECT w.id FROM wisps w %s %s WHERE %s AND %s LIMIT %d",
+		moleculeStepJoin, reapProtectedLabelJoin, openWispStatusWhere, reapProtectedWhere, DefaultBatchSize)
 	moleculeStepsClosed, err := closeWispsInBatches(ctx, conn, moleculeStepIDQuery, nil, "closed molecule steps")
 	if err != nil {
 		return nil, err
@@ -474,8 +485,8 @@ func Reap(db *sql.DB, dbName string, maxAge time.Duration, dryRun bool) (*ReapRe
 	// This avoids holding a write lock on the entire table for minutes.
 	// Uses LEFT JOIN anti-pattern instead of correlated EXISTS to avoid O(n*m) cost (gt-jd1z).
 	idQuery := fmt.Sprintf(
-		"SELECT w.id FROM wisps w %s %s WHERE %s LIMIT %d",
-		parentJoin, moleculeStepExcludeJoin, whereClause, DefaultBatchSize)
+		"SELECT w.id FROM wisps w %s %s %s WHERE %s LIMIT %d",
+		parentJoin, moleculeStepExcludeJoin, reapProtectedLabelJoin, whereClause, DefaultBatchSize)
 
 	totalReaped, err := closeWispsInBatches(ctx, conn, idQuery, []interface{}{cutoff}, "stale wisps")
 	if err != nil {
@@ -549,9 +560,13 @@ func closeWispsInBatches(ctx context.Context, runner sqlRunner, idQuery string, 
 		}
 		inClause := strings.Join(placeholders, ",")
 
+		// Re-check status and protection in the UPDATE itself so a wisp that
+		// changed between SELECT and UPDATE is never closed. The predicate must
+		// stay equivalent to reapProtectedWhere, otherwise the SELECT would keep
+		// returning rows this UPDATE skips.
 		updateQuery := fmt.Sprintf(
-			"UPDATE wisps SET status='closed', closed_at=NOW() WHERE id IN (%s) AND status IN ('open', 'hooked', 'in_progress') AND issue_type != 'agent'",
-			inClause)
+			"UPDATE wisps SET status='closed', closed_at=NOW() WHERE id IN (%s) AND status IN ('open', 'hooked', 'in_progress') AND issue_type NOT IN (%s) AND id NOT IN (SELECT wl.issue_id FROM wisp_labels wl WHERE wl.label IN (%s))",
+			inClause, reapProtectedTypes, reapProtectedLabels)
 		sqlResult, err := runner.ExecContext(ctx, updateQuery, args...)
 		if err != nil {
 			return total, fmt.Errorf("close %s batch: %w", description, err)
@@ -715,30 +730,57 @@ func purgeOldMail(db *sql.DB, dbName string, mailDeleteAge time.Duration, dryRun
 	return totalDeleted, nil
 }
 
-// AutoClose closes issues that have been open with no updates past staleAge.
-// Excludes P0/P1 priority, epics, hooked/pinned issues, standing-order labels,
-// and issues with active dependencies.
-func AutoClose(db *sql.DB, dbName string, staleAge time.Duration, dryRun bool) (*AutoCloseResult, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), DefaultQueryTimeout)
-	defer cancel()
+// autoCloseProtectedTypes are issue types whose lifecycle is never driven by
+// staleness:
+//   - epics and molecules close through their children (molecule roots include
+//     long-lived patrol molecules);
+//   - convoys follow their tracked beads (hq-jnap): their lifecycle is driven
+//     by tracked-bead status (`gt convoy check` / refinery post-merge), and the
+//     'tracks' relation is non-blocking so the dependency exclusions do NOT
+//     protect a convoy with open tracked issues. Stale-closing a convoy while
+//     its tracked beads are open orphans them from dispatch tracking and causes
+//     duplicate dispatches (hq-qouv/hq-shb1 incident);
+//   - agent, rig and role beads are persistent identities;
+//   - merge requests are owned by the refinery.
+const autoCloseProtectedTypes = "'epic', 'convoy', 'molecule', 'agent', 'rig', 'role', 'merge-request'"
 
-	staleCutoff := time.Now().UTC().Add(-staleAge)
-	result := &AutoCloseResult{Database: dbName, DryRun: dryRun}
+// autoCloseProtectedLabels mark issues never closed for staleness. Current
+// agent beads and merge requests are type=task and are identified only by
+// their gt:agent / gt:merge-request label (see beads.IsAgentBead). Agent
+// heartbeats write labels, not issues.updated_at, so a live agent bead looks
+// stale to the updated_at clock.
+const autoCloseProtectedLabels = "'gt:standing-orders', 'gt:keep', 'gt:role', 'gt:rig', 'gt:agent', 'gt:merge-request'"
 
-	// Convoys are excluded from staleness auto-close (hq-jnap): their lifecycle
-	// is driven by tracked-bead status (`gt convoy check` / refinery post-merge),
-	// and the 'tracks' relation is non-blocking so the dependency exclusions
-	// below do NOT protect a convoy with open tracked issues. Stale-closing a
-	// convoy while its tracked beads are open orphans them from dispatch
-	// tracking and causes duplicate dispatches (hq-qouv/hq-shb1 incident).
-	whereClause := fmt.Sprintf(`
+// autoCloseEligibleWhere returns the WHERE condition (alias i on issues)
+// selecting issues that staleness auto-close may close. It is shared by
+// AutoClose and Scan so their counts always agree. It takes two placeholders:
+// the staleness cutoff and the current time (for defer_until).
+//
+// Besides staleness, an issue is eligible only if none of these apply:
+//   - priority P0/P1, or a status other than open/in_progress
+//   - a protected type (autoCloseProtectedTypes) or label (autoCloseProtectedLabels)
+//   - pinned or template beads
+//   - an external reference: the issue mirrors an external tracker, which owns
+//     its lifecycle
+//   - an assignee: assignment is the declared signal that someone owns the
+//     work; whether the owner is still alive is for the witness to decide, not
+//     an updated_at clock
+//   - deferred until a future date (defer_until)
+//   - an open dependency in either direction
+func autoCloseEligibleWhere(dbName string) string {
+	return fmt.Sprintf(`
 		i.status IN ('open', 'in_progress')
 		AND i.updated_at < ?
 		AND i.priority > 1
-		AND i.issue_type NOT IN ('epic', 'convoy')
+		AND i.issue_type NOT IN (`+autoCloseProtectedTypes+`)
+		AND COALESCE(i.pinned, 0) = 0
+		AND COALESCE(i.is_template, 0) = 0
+		AND COALESCE(TRIM(i.external_ref), '') = ''
+		AND COALESCE(TRIM(i.assignee), '') = ''
+		AND (i.defer_until IS NULL OR i.defer_until <= ?)
 		AND i.id NOT IN (
 			SELECT DISTINCT l.issue_id FROM `+"`%s`"+`.labels l
-			WHERE l.label IN ('gt:standing-orders', 'gt:keep', 'gt:role', 'gt:rig')
+			WHERE l.label IN (`+autoCloseProtectedLabels+`)
 		)
 		AND i.id NOT IN (
 			SELECT DISTINCT d.issue_id FROM `+"`%s`"+`.dependencies d
@@ -751,11 +793,26 @@ func AutoClose(db *sql.DB, dbName string, staleAge time.Duration, dryRun bool) (
 			WHERE d.depends_on_issue_id IS NOT NULL
 			AND blocker.status IN ('open', 'in_progress')
 		)`, dbName, dbName, dbName, dbName, dbName)
+}
+
+// AutoClose closes issues that have been open with no updates past staleAge.
+// Eligibility is decided by autoCloseEligibleWhere (shared with Scan): it never
+// closes P0/P1 issues, epics, molecules, convoys, agent/rig/role identity beads,
+// merge requests, pinned or template beads, externally tracked, assigned or
+// deferred issues, issues with opt-out labels, or issues with active
+// dependencies.
+func AutoClose(db *sql.DB, dbName string, staleAge time.Duration, dryRun bool) (*AutoCloseResult, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), DefaultQueryTimeout)
+	defer cancel()
+
+	now := time.Now().UTC()
+	staleCutoff := now.Add(-staleAge)
+	result := &AutoCloseResult{Database: dbName, DryRun: dryRun}
 
 	// Two-step SELECT-then-UPDATE to avoid self-referencing subquery in UPDATE,
 	// which is not valid MySQL (Error 1093) and fragile in Dolt (dolthub/dolt#10600).
-	selectQuery := fmt.Sprintf("SELECT i.id, i.title, i.updated_at FROM issues i WHERE %s", whereClause)
-	rows, err := db.QueryContext(ctx, selectQuery, staleCutoff)
+	selectQuery := "SELECT i.id, i.title, i.updated_at FROM issues i WHERE " + autoCloseEligibleWhere(dbName)
+	rows, err := db.QueryContext(ctx, selectQuery, staleCutoff, now)
 	if err != nil {
 		if isTableNotFound(err) {
 			return result, nil // issues/dependencies not on this server
@@ -779,7 +836,6 @@ func AutoClose(db *sql.DB, dbName string, staleAge time.Duration, dryRun bool) (
 	rows.Close()
 
 	// Build per-issue closure log entries.
-	now := time.Now().UTC()
 	ids := make([]string, len(candidates))
 	for i, c := range candidates {
 		ids[i] = c.id
