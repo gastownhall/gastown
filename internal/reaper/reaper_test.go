@@ -130,6 +130,7 @@ func TestReaperQueriesUseTypedDependencyColumns(t *testing.T) {
 
 	scanBody := sourceBetween(t, source, "func Scan(", "func Reap(")
 	autoCloseBody := sourceBetween(t, source, "func AutoClose(", "// batchDeleteRows")
+	eligibleBody := sourceBetween(t, source, "func autoCloseEligibleWhere(", "// AutoClose closes")
 	batchDeleteBody := sourceBetween(t, source, "func batchDeleteRows(", "// ClosePluginReceiptResult")
 	schemaBody := sourceBetween(t, source, "func HasReaperSchema(", "func tableExists(")
 
@@ -142,6 +143,7 @@ func TestReaperQueriesUseTypedDependencyColumns(t *testing.T) {
 		}
 	}
 
+	// Scan and AutoClose share one stale-issue predicate, autoCloseEligibleWhere.
 	for _, body := range []struct {
 		name string
 		text string
@@ -149,15 +151,18 @@ func TestReaperQueriesUseTypedDependencyColumns(t *testing.T) {
 		{name: "Scan", text: scanBody},
 		{name: "AutoClose", text: autoCloseBody},
 	} {
-		if !strings.Contains(body.text, "d.depends_on_issue_id = dep.id") {
-			t.Fatalf("%s should join dependency blockers through depends_on_issue_id", body.name)
+		if !strings.Contains(body.text, "autoCloseEligibleWhere(dbName)") {
+			t.Fatalf("%s should select stale issues through autoCloseEligibleWhere", body.name)
 		}
-		if !strings.Contains(body.text, "SELECT DISTINCT d.depends_on_issue_id") {
-			t.Fatalf("%s should exclude blocked issues through depends_on_issue_id", body.name)
-		}
-		if !strings.Contains(body.text, "d.depends_on_issue_id IS NOT NULL") {
-			t.Fatalf("%s should guard nullable depends_on_issue_id in NOT IN subquery", body.name)
-		}
+	}
+	if !strings.Contains(eligibleBody, "d.depends_on_issue_id = dep.id") {
+		t.Fatal("autoCloseEligibleWhere should join dependency blockers through depends_on_issue_id")
+	}
+	if !strings.Contains(eligibleBody, "SELECT DISTINCT d.depends_on_issue_id") {
+		t.Fatal("autoCloseEligibleWhere should exclude blocked issues through depends_on_issue_id")
+	}
+	if !strings.Contains(eligibleBody, "d.depends_on_issue_id IS NOT NULL") {
+		t.Fatal("autoCloseEligibleWhere should guard nullable depends_on_issue_id in NOT IN subquery")
 	}
 
 	if !strings.Contains(scanBody, "wd.depends_on_wisp_id IS NOT NULL OR wd.depends_on_issue_id IS NOT NULL") {

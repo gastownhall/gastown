@@ -382,28 +382,12 @@ func Scan(db *sql.DB, dbName string, maxAge, purgeAge, mailDeleteAge, staleIssue
 		// issues/labels table not on this server — skip mail count
 	}
 
-	// Count stale issue candidates.
+	// Count stale issue candidates with the exact AutoClose eligibility
+	// (autoCloseEligibleWhere), so scan never reports issues auto-close would
+	// refuse to close.
 	// Same caveat: issues/dependencies tables may live on a separate Dolt instance.
-	// Convoys excluded to mirror AutoClose (hq-jnap): convoy lifecycle is
-	// tracked-bead-status driven, never staleness driven.
-	staleQuery := `
-		SELECT COUNT(*) FROM issues i
-		WHERE i.status IN ('open', 'in_progress')
-		AND i.updated_at < ?
-		AND i.priority > 1
-		AND i.issue_type NOT IN ('epic', 'convoy')
-		AND i.id NOT IN (
-			SELECT DISTINCT d.issue_id FROM dependencies d
-			INNER JOIN issues dep ON d.depends_on_issue_id = dep.id
-			WHERE dep.status IN ('open', 'in_progress')
-		)
-		AND i.id NOT IN (
-			SELECT DISTINCT d.depends_on_issue_id FROM dependencies d
-			INNER JOIN issues blocker ON d.issue_id = blocker.id
-			WHERE d.depends_on_issue_id IS NOT NULL
-			AND blocker.status IN ('open', 'in_progress')
-		)`
-	if err := db.QueryRowContext(ctx, staleQuery, now.Add(-staleIssueAge)).Scan(&result.StaleCandidates); err != nil {
+	staleQuery := "SELECT COUNT(*) FROM issues i WHERE " + autoCloseEligibleWhere(dbName)
+	if err := db.QueryRowContext(ctx, staleQuery, now.Add(-staleIssueAge), now).Scan(&result.StaleCandidates); err != nil {
 		if !isTableNotFound(err) {
 			return nil, fmt.Errorf("count stale candidates: %w", err)
 		}
@@ -746,30 +730,57 @@ func purgeOldMail(db *sql.DB, dbName string, mailDeleteAge time.Duration, dryRun
 	return totalDeleted, nil
 }
 
-// AutoClose closes issues that have been open with no updates past staleAge.
-// Excludes P0/P1 priority, epics, hooked/pinned issues, standing-order labels,
-// and issues with active dependencies.
-func AutoClose(db *sql.DB, dbName string, staleAge time.Duration, dryRun bool) (*AutoCloseResult, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), DefaultQueryTimeout)
-	defer cancel()
+// autoCloseProtectedTypes are issue types whose lifecycle is never driven by
+// staleness:
+//   - epics and molecules close through their children (molecule roots include
+//     long-lived patrol molecules);
+//   - convoys follow their tracked beads (hq-jnap): their lifecycle is driven
+//     by tracked-bead status (`gt convoy check` / refinery post-merge), and the
+//     'tracks' relation is non-blocking so the dependency exclusions do NOT
+//     protect a convoy with open tracked issues. Stale-closing a convoy while
+//     its tracked beads are open orphans them from dispatch tracking and causes
+//     duplicate dispatches (hq-qouv/hq-shb1 incident);
+//   - agent, rig and role beads are persistent identities;
+//   - merge requests are owned by the refinery.
+const autoCloseProtectedTypes = "'epic', 'convoy', 'molecule', 'agent', 'rig', 'role', 'merge-request'"
 
-	staleCutoff := time.Now().UTC().Add(-staleAge)
-	result := &AutoCloseResult{Database: dbName, DryRun: dryRun}
+// autoCloseProtectedLabels mark issues never closed for staleness. Current
+// agent beads and merge requests are type=task and are identified only by
+// their gt:agent / gt:merge-request label (see beads.IsAgentBead). Agent
+// heartbeats write labels, not issues.updated_at, so a live agent bead looks
+// stale to the updated_at clock.
+const autoCloseProtectedLabels = "'gt:standing-orders', 'gt:keep', 'gt:role', 'gt:rig', 'gt:agent', 'gt:merge-request'"
 
-	// Convoys are excluded from staleness auto-close (hq-jnap): their lifecycle
-	// is driven by tracked-bead status (`gt convoy check` / refinery post-merge),
-	// and the 'tracks' relation is non-blocking so the dependency exclusions
-	// below do NOT protect a convoy with open tracked issues. Stale-closing a
-	// convoy while its tracked beads are open orphans them from dispatch
-	// tracking and causes duplicate dispatches (hq-qouv/hq-shb1 incident).
-	whereClause := fmt.Sprintf(`
+// autoCloseEligibleWhere returns the WHERE condition (alias i on issues)
+// selecting issues that staleness auto-close may close. It is shared by
+// AutoClose and Scan so their counts always agree. It takes two placeholders:
+// the staleness cutoff and the current time (for defer_until).
+//
+// Besides staleness, an issue is eligible only if none of these apply:
+//   - priority P0/P1, or a status other than open/in_progress
+//   - a protected type (autoCloseProtectedTypes) or label (autoCloseProtectedLabels)
+//   - pinned or template beads
+//   - an external reference: the issue mirrors an external tracker, which owns
+//     its lifecycle
+//   - an assignee: assignment is the declared signal that someone owns the
+//     work; whether the owner is still alive is for the witness to decide, not
+//     an updated_at clock
+//   - deferred until a future date (defer_until)
+//   - an open dependency in either direction
+func autoCloseEligibleWhere(dbName string) string {
+	return fmt.Sprintf(`
 		i.status IN ('open', 'in_progress')
 		AND i.updated_at < ?
 		AND i.priority > 1
-		AND i.issue_type NOT IN ('epic', 'convoy')
+		AND i.issue_type NOT IN (`+autoCloseProtectedTypes+`)
+		AND COALESCE(i.pinned, 0) = 0
+		AND COALESCE(i.is_template, 0) = 0
+		AND COALESCE(TRIM(i.external_ref), '') = ''
+		AND COALESCE(TRIM(i.assignee), '') = ''
+		AND (i.defer_until IS NULL OR i.defer_until <= ?)
 		AND i.id NOT IN (
 			SELECT DISTINCT l.issue_id FROM `+"`%s`"+`.labels l
-			WHERE l.label IN ('gt:standing-orders', 'gt:keep', 'gt:role', 'gt:rig')
+			WHERE l.label IN (`+autoCloseProtectedLabels+`)
 		)
 		AND i.id NOT IN (
 			SELECT DISTINCT d.issue_id FROM `+"`%s`"+`.dependencies d
@@ -782,11 +793,26 @@ func AutoClose(db *sql.DB, dbName string, staleAge time.Duration, dryRun bool) (
 			WHERE d.depends_on_issue_id IS NOT NULL
 			AND blocker.status IN ('open', 'in_progress')
 		)`, dbName, dbName, dbName, dbName, dbName)
+}
+
+// AutoClose closes issues that have been open with no updates past staleAge.
+// Eligibility is decided by autoCloseEligibleWhere (shared with Scan): it never
+// closes P0/P1 issues, epics, molecules, convoys, agent/rig/role identity beads,
+// merge requests, pinned or template beads, externally tracked, assigned or
+// deferred issues, issues with opt-out labels, or issues with active
+// dependencies.
+func AutoClose(db *sql.DB, dbName string, staleAge time.Duration, dryRun bool) (*AutoCloseResult, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), DefaultQueryTimeout)
+	defer cancel()
+
+	now := time.Now().UTC()
+	staleCutoff := now.Add(-staleAge)
+	result := &AutoCloseResult{Database: dbName, DryRun: dryRun}
 
 	// Two-step SELECT-then-UPDATE to avoid self-referencing subquery in UPDATE,
 	// which is not valid MySQL (Error 1093) and fragile in Dolt (dolthub/dolt#10600).
-	selectQuery := fmt.Sprintf("SELECT i.id, i.title, i.updated_at FROM issues i WHERE %s", whereClause)
-	rows, err := db.QueryContext(ctx, selectQuery, staleCutoff)
+	selectQuery := "SELECT i.id, i.title, i.updated_at FROM issues i WHERE " + autoCloseEligibleWhere(dbName)
+	rows, err := db.QueryContext(ctx, selectQuery, staleCutoff, now)
 	if err != nil {
 		if isTableNotFound(err) {
 			return result, nil // issues/dependencies not on this server
@@ -810,7 +836,6 @@ func AutoClose(db *sql.DB, dbName string, staleAge time.Duration, dryRun bool) (
 	rows.Close()
 
 	// Build per-issue closure log entries.
-	now := time.Now().UTC()
 	ids := make([]string, len(candidates))
 	for i, c := range candidates {
 		ids[i] = c.id

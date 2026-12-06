@@ -6,7 +6,9 @@ import (
 	"database/sql"
 	"fmt"
 	"os"
+	"sort"
 	"strconv"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -175,6 +177,101 @@ func statusOf(t *testing.T, db *sql.DB, table, id string) string {
 		t.Fatalf("status of %s in %s: %v", id, table, err)
 	}
 	return status
+}
+
+func closedIDs(entries []ClosedEntry) []string {
+	ids := make([]string, 0, len(entries))
+	for _, e := range entries {
+		ids = append(ids, e.ID)
+	}
+	sort.Strings(ids)
+	return ids
+}
+
+// TestAutoCloseProtectsIdentityAndOwnedBeads: staleness auto-close must only
+// close plain, unowned, stale work. Agent beads (gt:agent, type=task), rig and
+// role beads, molecules (including patrol molecules), merge requests, and
+// issues that are externally tracked, assigned, deferred, pinned or templates
+// are never closed, whatever their updated_at.
+func TestAutoCloseProtectsIdentityAndOwnedBeads(t *testing.T) {
+	db, dbName := openReaperTestDB(t)
+	stale := 40 * 24 * time.Hour
+	future := time.Now().UTC().Add(72 * time.Hour)
+	past := time.Now().UTC().Add(-72 * time.Hour)
+
+	insertBeads(t, db, "issues", []seedBead{
+		// Eligible: plain stale work with nothing protecting it.
+		{id: "gt-plain", age: stale},
+		{id: "gt-defer-past", deferUntil: &past, age: stale},
+
+		// Already protected on main (controls).
+		{id: "gt-epic", issueType: "epic", age: stale},
+		{id: "gt-convoy", issueType: "convoy", age: stale},
+		{id: "gt-keep", labels: []string{"gt:keep"}, age: stale},
+		{id: "gt-p1", priority: 1, age: stale},
+
+		// Identity beads.
+		{id: "gt-agent-label", labels: []string{"gt:agent", "idle:3"}, age: stale},
+		{id: "gt-agent-type", issueType: "agent", age: stale},
+		{id: "gt-rig-type", issueType: "rig", age: stale},
+		{id: "gt-role-type", issueType: "role", age: stale},
+
+		// Molecules (patrol molecules are long-lived roots).
+		{id: "gt-molecule", issueType: "molecule", age: stale},
+		{id: "gt-template", isTemplate: 1, age: stale},
+
+		// Merge requests, by type and by label.
+		{id: "gt-mr-type", issueType: "merge-request", age: stale},
+		{id: "gt-mr-label", labels: []string{"gt:merge-request"}, age: stale},
+
+		// Owned or explicitly parked work.
+		{id: "gt-external", externalRef: "gh-1234", age: stale},
+		{id: "gt-assigned", status: "in_progress", assignee: "myrig/polecats/alpha", age: stale},
+		{id: "gt-defer-future", deferUntil: &future, age: stale},
+		{id: "gt-pinned", pinned: 1, age: stale},
+	})
+
+	want := []string{"gt-defer-past", "gt-plain"}
+	staleAge := 7 * 24 * time.Hour
+
+	scan, err := Scan(db, dbName, 24*time.Hour, staleAge, staleAge, staleAge)
+	if err != nil {
+		t.Fatalf("Scan: %v", err)
+	}
+	if scan.StaleCandidates != len(want) {
+		t.Errorf("Scan StaleCandidates = %d, want %d", scan.StaleCandidates, len(want))
+	}
+
+	dry, err := AutoClose(db, dbName, staleAge, true)
+	if err != nil {
+		t.Fatalf("AutoClose dry-run: %v", err)
+	}
+	if got := closedIDs(dry.ClosedEntries); strings.Join(got, ",") != strings.Join(want, ",") {
+		t.Fatalf("AutoClose dry-run candidates = %v, want %v", got, want)
+	}
+
+	res, err := AutoClose(db, dbName, staleAge, false)
+	if err != nil {
+		t.Fatalf("AutoClose: %v", err)
+	}
+	if got := closedIDs(res.ClosedEntries); strings.Join(got, ",") != strings.Join(want, ",") {
+		t.Fatalf("AutoClose closed %v, want %v", got, want)
+	}
+	for _, id := range want {
+		if s := statusOf(t, db, "issues", id); s != "closed" {
+			t.Errorf("%s status = %q, want closed", id, s)
+		}
+	}
+	for _, id := range []string{
+		"gt-epic", "gt-convoy", "gt-keep", "gt-p1",
+		"gt-agent-label", "gt-agent-type", "gt-rig-type", "gt-role-type",
+		"gt-molecule", "gt-template", "gt-mr-type", "gt-mr-label",
+		"gt-external", "gt-assigned", "gt-defer-future", "gt-pinned",
+	} {
+		if s := statusOf(t, db, "issues", id); s == "closed" {
+			t.Errorf("%s was closed by auto-close, must stay open", id)
+		}
+	}
 }
 
 // TestReapNeverClosesMergeRequestsOrIdentityWisps: the wisp reaper must not
