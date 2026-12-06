@@ -337,6 +337,7 @@ func TestReapExcludesAgentBeads(t *testing.T) {
 // TestScanExcludesAgentBeads documents that Scan() must use the same eligibility
 // predicate as Reap() for stale open wisps. If Scan counts agent beads but Reap
 // excludes them, the operator sees scan>0 and reap=0 for the same cutoff.
+// Both use reapProtectedWhere, which excludes agent beads by type and label.
 func TestScanExcludesAgentBeads(t *testing.T) {
 	sourcePath := "reaper.go"
 	data, err := os.ReadFile(sourcePath)
@@ -350,8 +351,14 @@ func TestScanExcludesAgentBeads(t *testing.T) {
 		t.Fatalf("could not isolate Scan() body in %s", sourcePath)
 	}
 	scanBody := source[scanStart:reapStart]
-	if !strings.Contains(scanBody, "w.issue_type != 'agent'") {
-		t.Fatalf("expected Scan() eligibility to exclude agent beads, scan body was:\n%s", scanBody)
+	if got := strings.Count(scanBody, "reapProtectedWhere"); got < 2 {
+		t.Fatalf("expected Scan() molecule-step and stale counts to use reapProtectedWhere, found %d use(s); scan body was:\n%s", got, scanBody)
+	}
+	if !strings.Contains(reapProtectedTypes, "'agent'") {
+		t.Fatalf("reapProtectedTypes must exclude agent beads, got %s", reapProtectedTypes)
+	}
+	if !strings.Contains(reapProtectedLabels, "'gt:agent'") {
+		t.Fatalf("reapProtectedLabels must exclude gt:agent beads, got %s", reapProtectedLabels)
 	}
 }
 
@@ -778,7 +785,8 @@ func validateMoleculeStepQuery(query string) error {
 		"pm.status = 'closed'",
 		"NOT EXISTS",
 		"open_dep.depends_on_external IS NOT NULL",
-		"w.issue_type != 'agent'",
+		normalizeSQL(reapProtectedLabelJoin),
+		reapProtectedWhere,
 		"w.status IN ('open', 'hooked', 'in_progress')",
 	)
 }
@@ -791,7 +799,8 @@ func validateStaleWispQuery(query string) error {
 		"pi.status IN ('open', 'hooked', 'in_progress')",
 		"depends_on_external IS NOT NULL",
 		"wd.type = 'parent-child'",
-		"w.issue_type != 'agent'",
+		normalizeSQL(reapProtectedLabelJoin),
+		reapProtectedWhere,
 		"w.created_at < ?",
 		"open_parent.issue_id IS NULL",
 		"closed_molecule_step.issue_id IS NULL",
