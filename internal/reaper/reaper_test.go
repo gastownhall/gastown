@@ -355,6 +355,36 @@ func TestScanExcludesAgentBeads(t *testing.T) {
 	}
 }
 
+// TestStaleAutoCloseExcludesAgentRoleBeads guards the ga-8v5 fix: staleness
+// auto-close closed the LIVE agent role bead ga-game-witness (gt:agent label)
+// because the label exclusion list omitted gt:agent. Both AutoClose's WHERE
+// clause and Scan's stale-candidate count must exclude gt:agent (and the
+// other infrastructure labels), and the two predicates must stay mirrored.
+func TestStaleAutoCloseExcludesAgentRoleBeads(t *testing.T) {
+	sourcePath := "reaper.go"
+	data, err := os.ReadFile(sourcePath)
+	if err != nil {
+		t.Fatalf("read %s: %v", sourcePath, err)
+	}
+	source := string(data)
+
+	scanBody := sourceBetween(t, source, "func Scan(", "func Reap(")
+	autoCloseBody := sourceBetween(t, source, "func AutoClose(", "// batchDeleteRows")
+
+	const labelList = "'gt:standing-orders', 'gt:keep', 'gt:role', 'gt:rig', 'gt:agent'"
+	for _, body := range []struct {
+		name string
+		text string
+	}{
+		{name: "Scan staleQuery", text: scanBody},
+		{name: "AutoClose whereClause", text: autoCloseBody},
+	} {
+		if !strings.Contains(body.text, labelList) {
+			t.Fatalf("%s must exclude infrastructure labels with gt:agent via %q", body.name, labelList)
+		}
+	}
+}
+
 // TestReapExcludesHookedWisps verifies that wisps with status 'hooked' are never
 // reaped and never closed as molecule steps, even if they are old, have a closed
 // parent molecule, or have no parent at all. Hooked wisps are live patrol anchors.
