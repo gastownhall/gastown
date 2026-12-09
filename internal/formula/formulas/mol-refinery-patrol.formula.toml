@@ -108,7 +108,7 @@ When `await-event` outputs `EFFORT: full`, run all steps thoroughly (normal mode
 
 The goal: idle cycles should burn ~10% of the tokens a full patrol uses."""
 formula = "mol-refinery-patrol"
-version = 16
+version = 17
 
 [vars]
 [vars.wisp_type]
@@ -187,11 +187,18 @@ default = "gt"
 id = "inbox-check"
 title = "Check refinery mail"
 description = """
-First, clean up wisps from previous cycles (closed wisps + abandoned wisps):
+First, preview wisp cleanup from previous cycles (NON-DESTRUCTIVE preview only):
 ```bash
-bd mol wisp gc --closed --force
-bd mol wisp gc --age 1h --force
+bd mol wisp gc --closed --dry-run
+bd mol wisp gc --age 1h --dry-run
 ```
+
+> **HAZARD RULE (ga-g2o):** Never run `bd mol wisp gc --force` from this patrol.
+> Unscoped wisp GC destroyed live merge-request wisps (ga-wisp-32g) and closed
+> MR evidence (ga-wisp-0e1); wisps are dolt_ignore, so the loss is unrecoverable.
+> Review the dry-run output and report suspicious wisps by mail instead — actual
+> cleanup belongs to the reaper dog, which excludes gt:merge-request-labeled
+> wisps since ga-g2o.
 
 Then check mail for MERGE_READY submissions, escalations, and messages.
 

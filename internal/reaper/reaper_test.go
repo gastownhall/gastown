@@ -456,6 +456,96 @@ func TestReapExcludesHookedWisps(t *testing.T) {
 	}
 }
 
+// TestReaperExcludesMrLabeledWisps guards the ga-g2o fix: the reaper must never
+// close or purge wisps labeled gt:merge-request. MR wisps are the durable record
+// of an open merge request; ga-wisp-32g (live queue entry) and ga-wisp-0e1
+// (closed, cited as evidence) were destroyed by unscoped wisp gc before this
+// guard existed, and wisps are dolt_ignore so the loss was unrecoverable.
+// Every destructive surface (Scan counts, Reap close path, purge delete path)
+// must carry the exclusion; the SQL-fragment validators in the fake driver
+// enforce it at query level, this test enforces it at source level.
+func TestReaperExcludesMrLabeledWisps(t *testing.T) {
+	sourcePath := "reaper.go"
+	data, err := os.ReadFile(sourcePath)
+	if err != nil {
+		t.Fatalf("read %s: %v", sourcePath, err)
+	}
+	source := string(data)
+
+	// The label constant must match the label mq_submit attaches to MR beads.
+	if !strings.Contains(source, `mrLabel = "gt:merge-request"`) {
+		t.Fatalf("reaper.go must define mrLabel = %q", "gt:merge-request")
+	}
+
+	for _, fn := range []struct {
+		name      string
+		startMark string
+		endMark   string
+	}{
+		{"Scan", "func Scan(", "func Reap("},
+		{"Reap", "func Reap(", "func closeWispsInBatches("},
+		{"purgeClosedWisps", "func purgeClosedWisps(", "func purgeOldMail("},
+	} {
+		start := strings.Index(source, fn.startMark)
+		end := strings.Index(source, fn.endMark)
+		if start == -1 || end == -1 || end <= start {
+			t.Fatalf("could not isolate %s() body in %s", fn.name, sourcePath)
+		}
+		body := source[start:end]
+		if !strings.Contains(body, "newMrExclusion") {
+			t.Fatalf("%s() must probe for the wisp_labels MR exclusion (ga-g2o)", fn.name)
+		}
+		if !strings.Contains(body, "mr.join") || !strings.Contains(body, "mr.where") {
+			t.Fatalf("%s() must interpolate the MR exclusion fragments into its queries", fn.name)
+		}
+	}
+}
+
+// TestReapDegradesWithoutWispLabelsTable verifies that a database missing the
+// wisp_labels table still scans and reaps normally: no labels can exist there,
+// so no MR wisps can exist there either, and reaping must not fail closed.
+func TestReapDegradesWithoutWispLabelsTable(t *testing.T) {
+	now := time.Now().UTC()
+	state := &fakeReaperState{
+		wisps: map[string]*fakeWisp{
+			"open-orphan-old": {id: "open-orphan-old", status: "open", issueType: "task", createdAt: now.Add(-48 * time.Hour)},
+		},
+		ops:               map[int][]string{},
+		wispLabelsMissing: true,
+	}
+	db := openFakeReaperDB(t, state)
+	t.Cleanup(func() { _ = db.Close() })
+
+	maxAge := 24 * time.Hour
+	scan, err := Scan(db, "testdb", maxAge, 7*24*time.Hour, 7*24*time.Hour, 30*24*time.Hour)
+	if err != nil {
+		t.Fatalf("Scan: %v", err)
+	}
+	if scan.ReapCandidates != 1 {
+		t.Fatalf("Scan ReapCandidates = %d, want 1", scan.ReapCandidates)
+	}
+
+	result, err := Reap(db, "testdb", maxAge, false)
+	if err != nil {
+		t.Fatalf("Reap: %v", err)
+	}
+	if result.Reaped != 1 {
+		t.Fatalf("Reap Reaped = %d, want 1", result.Reaped)
+	}
+	if got := state.status("open-orphan-old"); got != "closed" {
+		t.Fatalf("open-orphan-old status = %q, want closed", got)
+	}
+
+	// No query may reference the absent table.
+	for connID, ops := range state.ops {
+		for _, op := range ops {
+			if strings.Contains(op, "wisp_labels") {
+				t.Fatalf("conn %d issued a query referencing wisp_labels although the table is missing: %s", connID, op)
+			}
+		}
+	}
+}
+
 func TestClosedMoleculeStepReapBehavior(t *testing.T) {
 	now := time.Now().UTC()
 	state := &fakeReaperState{
@@ -592,11 +682,12 @@ type fakeDep struct {
 }
 
 type fakeReaperState struct {
-	mu       sync.Mutex
-	wisps    map[string]*fakeWisp
-	deps     []fakeDep
-	nextConn int
-	ops      map[int][]string
+	mu                sync.Mutex
+	wisps             map[string]*fakeWisp
+	deps              []fakeDep
+	nextConn          int
+	ops               map[int][]string
+	wispLabelsMissing bool // simulates a database without the wisp_labels table (ga-g2o degradation path)
 }
 
 func (s *fakeReaperState) status(id string) string {
@@ -755,31 +846,37 @@ func (c *fakeReaperConn) QueryContext(_ context.Context, query string, args []dr
 	c.state.record(c.id, "QUERY "+normalized)
 
 	switch {
+	case strings.Contains(normalized, "information_schema.tables"):
+		// tableExists probe — gates the gt:merge-request exclusion (ga-g2o).
+		if c.state.wispLabelsMissing {
+			return fakeCountRows(0), nil
+		}
+		return fakeCountRows(1), nil
 	case strings.Contains(normalized, "SELECT COUNT(*) FROM wisps w") && strings.Contains(normalized, "created_at <"):
-		if err := validateStaleWispQuery(normalized); err != nil {
+		if err := validateStaleWispQuery(normalized, !c.state.wispLabelsMissing); err != nil {
 			return nil, err
 		}
 		return fakeCountRows(len(c.state.staleCandidatesLocked(namedTime(args), strings.Contains(normalized, "closed_molecule_step.issue_id IS NULL")))), nil
 	case strings.Contains(normalized, "SELECT COUNT(*) FROM wisps w") && strings.Contains(normalized, "pm.issue_type = 'molecule'"):
-		if err := validateMoleculeStepQuery(normalized); err != nil {
+		if err := validateMoleculeStepQuery(normalized, !c.state.wispLabelsMissing); err != nil {
 			return nil, err
 		}
 		return fakeCountRows(len(c.state.moleculeStepCandidatesLocked())), nil
 	case strings.Contains(normalized, "SELECT COUNT(*) FROM wisps WHERE status IN"):
 		return fakeCountRows(c.state.openCountLocked()), nil
-	case strings.Contains(normalized, "SELECT COUNT(*) FROM wisps w WHERE w.status = 'closed'"):
+	case strings.Contains(normalized, "SELECT COUNT(*) FROM wisps w") && strings.Contains(normalized, "w.status = 'closed'"):
 		return fakeCountRows(0), nil
 	case strings.Contains(normalized, "SELECT COUNT(*) FROM issues"):
 		return fakeCountRows(0), nil
 	case strings.Contains(normalized, "SELECT COUNT(*) FROM wisp_dependencies wd"):
 		return fakeCountRows(0), nil
 	case strings.Contains(normalized, "SELECT w.id FROM wisps w") && strings.Contains(normalized, "created_at <"):
-		if err := validateStaleWispQuery(normalized); err != nil {
+		if err := validateStaleWispQuery(normalized, !c.state.wispLabelsMissing); err != nil {
 			return nil, err
 		}
 		return fakeIDRows(c.state.staleCandidatesLocked(namedTime(args), strings.Contains(normalized, "closed_molecule_step.issue_id IS NULL"))), nil
 	case strings.Contains(normalized, "SELECT w.id FROM wisps w") && strings.Contains(normalized, "pm.issue_type = 'molecule'"):
-		if err := validateMoleculeStepQuery(normalized); err != nil {
+		if err := validateMoleculeStepQuery(normalized, !c.state.wispLabelsMissing); err != nil {
 			return nil, err
 		}
 		return fakeIDRows(c.state.moleculeStepCandidatesLocked()), nil
@@ -874,8 +971,8 @@ func normalizeSQL(query string) string {
 	return strings.Join(strings.Fields(query), " ")
 }
 
-func validateMoleculeStepQuery(query string) error {
-	return requireSQL(query,
+func validateMoleculeStepQuery(query string, mrProtection bool) error {
+	required := []string{
 		"wd.issue_id",
 		"pm.id = wd.depends_on_wisp_id",
 		"wd.type = 'parent-child'",
@@ -885,11 +982,16 @@ func validateMoleculeStepQuery(query string) error {
 		"open_dep.depends_on_external IS NOT NULL",
 		"w.issue_type != 'agent'",
 		"w.status IN ('open', 'in_progress')",
-	)
+	}
+	if mrProtection {
+		// ga-g2o: gt:merge-request-labeled wisps must be excluded.
+		required = append(required, "FROM wisp_labels", mrLabelExcludeWhere)
+	}
+	return requireSQL(query, required...)
 }
 
-func validateStaleWispQuery(query string) error {
-	return requireSQL(query,
+func validateStaleWispQuery(query string, mrProtection bool) error {
+	required := []string{
 		"wd.issue_id",
 		"pw.id = wd.depends_on_wisp_id",
 		"pi.id = wd.depends_on_issue_id",
@@ -901,7 +1003,12 @@ func validateStaleWispQuery(query string) error {
 		"w.created_at < ?",
 		"open_parent.issue_id IS NULL",
 		"closed_molecule_step.issue_id IS NULL",
-	)
+	}
+	if mrProtection {
+		// ga-g2o: gt:merge-request-labeled wisps must be excluded.
+		required = append(required, "FROM wisp_labels", mrLabelExcludeWhere)
+	}
+	return requireSQL(query, required...)
 }
 
 func requireSQL(query string, required ...string) error {
