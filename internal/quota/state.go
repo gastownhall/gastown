@@ -312,6 +312,9 @@ func ParseResetTime(resetsAt string, reference time.Time) (time.Time, error) {
 	if m[2] != "" {
 		fmt.Sscanf(m[2], "%d", &minute)
 	}
+	if hour < 1 || hour > 12 || minute < 0 || minute > 59 {
+		return time.Time{}, fmt.Errorf("cannot parse reset time %q: hour must be 1-12 and minute 0-59", resetsAt)
+	}
 
 	ampm := strings.ToLower(m[3])
 	if ampm == "pm" && hour != 12 {
