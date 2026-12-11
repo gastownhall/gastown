@@ -621,3 +621,114 @@ func TestParseDurationOrDefault_AllWebTimeoutDefaults(t *testing.T) {
 		})
 	}
 }
+
+// --- hq-g8ni: deterministic opencode model pin (--model) ---
+
+// TestRuntimeConfigModelPinOpencode is the hq-g8ni regression test. It proves
+// the --model guard BITES:
+//   - An opencode spawn with a configured Model pin gets an explicit --model
+//     flag (deterministic strata pin) via BuildCommand, BuildCommandWithPrompt,
+//     and BuildArgsWithPrompt.
+//   - WITHOUT the fix, no --model flag is emitted, so opencode's runtime
+//     select-chain non-deterministically injects a cloud pin that fails
+//     local-GPU admission (zombie spawn).
+//
+// Reverting the fix (removing the Model append from the builders) makes the
+// "includes --model" subtests FAIL; re-applying makes them PASS.
+func TestRuntimeConfigModelPinOpencode(t *testing.T) {
+	t.Parallel()
+
+	const strataPin = "llama-local/qwen4-35b-a3b-strata"
+
+	t.Run("BuildCommand includes --model for opencode when Model set", func(t *testing.T) {
+		rc := &RuntimeConfig{Command: "opencode", Args: []string{}, Model: strataPin}
+		got := rc.BuildCommand()
+		if !strings.Contains(got, "--model") {
+			t.Errorf("BuildCommand() = %q, should contain --model (hq-g8ni)", got)
+		}
+		if !strings.Contains(got, strataPin) {
+			t.Errorf("BuildCommand() = %q, should contain model pin %q", got, strataPin)
+		}
+	})
+
+	t.Run("BuildCommand omits --model for opencode when Model empty", func(t *testing.T) {
+		rc := &RuntimeConfig{Command: "opencode", Args: []string{}}
+		got := rc.BuildCommand()
+		if strings.Contains(got, "--model") {
+			t.Errorf("BuildCommand() = %q, should NOT contain --model when Model unset", got)
+		}
+	})
+
+	t.Run("BuildCommandWithPrompt includes --model and --prompt for opencode", func(t *testing.T) {
+		rc := &RuntimeConfig{Command: "opencode", Args: []string{}, Model: strataPin, PromptMode: "arg"}
+		got := rc.BuildCommandWithPrompt("gt prime")
+		if !strings.Contains(got, "--model") || !strings.Contains(got, strataPin) {
+			t.Errorf("BuildCommandWithPrompt() = %q, should contain --model %q", got, strataPin)
+		}
+		if !strings.Contains(got, "--prompt") {
+			t.Errorf("BuildCommandWithPrompt() = %q, should contain --prompt", got)
+		}
+	})
+
+	t.Run("BuildCommand shell-quotes model pin carrying #variant", func(t *testing.T) {
+		rc := &RuntimeConfig{Command: "opencode", Args: []string{}, Model: strataPin + "#low"}
+		got := rc.BuildCommand()
+		// The '#' must be shell-quoted so it is not parsed as a comment.
+		if !strings.Contains(got, "'"+strataPin+"#low'") {
+			t.Errorf("BuildCommand() = %q, should shell-quote the #variant pin", got)
+		}
+	})
+
+	t.Run("BuildCommand omits --model for non-opencode runtime (gate holds)", func(t *testing.T) {
+		// claude carries its model in Args (cost tiers); the Model field must not
+		// inject --model into a non-opencode runtime.
+		rc := &RuntimeConfig{Command: "claude", Args: []string{"--dangerously-skip-permissions"}, Model: strataPin}
+		got := rc.BuildCommand()
+		if strings.Contains(got, "--model") {
+			t.Errorf("BuildCommand() = %q, non-opencode runtime must NOT get --model from Model field", got)
+		}
+	})
+
+	t.Run("BuildArgsWithPrompt includes --model for opencode (exec path)", func(t *testing.T) {
+		rc := &RuntimeConfig{Command: "opencode", Args: []string{}, Model: strataPin}
+		got := rc.BuildArgsWithPrompt("")
+		hasModelFlag, hasModelVal := false, false
+		for _, a := range got {
+			if a == "--model" {
+				hasModelFlag = true
+			}
+			if a == strataPin {
+				hasModelVal = true
+			}
+		}
+		if !hasModelFlag || !hasModelVal {
+			t.Errorf("BuildArgsWithPrompt() = %v, should contain --model and pin", got)
+		}
+	})
+
+	t.Run("BuildArgsWithPrompt omits --model for opencode when Model empty", func(t *testing.T) {
+		rc := &RuntimeConfig{Command: "opencode", Args: []string{}}
+		got := rc.BuildArgsWithPrompt("")
+		for _, a := range got {
+			if a == "--model" {
+				t.Errorf("BuildArgsWithPrompt() = %v, should NOT contain --model when Model unset", got)
+			}
+		}
+	})
+
+	t.Run("full-path opencode binary gets --model", func(t *testing.T) {
+		rc := &RuntimeConfig{Command: "/home/user/.opencode/bin/opencode", Args: []string{}, Model: strataPin}
+		got := rc.BuildCommand()
+		if !strings.Contains(got, "--model") {
+			t.Errorf("BuildCommand() = %q, full-path opencode should get --model", got)
+		}
+	})
+
+	t.Run("Model flows through fillRuntimeDefaults", func(t *testing.T) {
+		rc := &RuntimeConfig{Command: "opencode", Model: strataPin}
+		got := fillRuntimeDefaults(rc)
+		if got.Model != strataPin {
+			t.Errorf("fillRuntimeDefaults().Model = %q, want %q", got.Model, strataPin)
+		}
+	})
+}

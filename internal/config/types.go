@@ -740,6 +740,16 @@ type RuntimeConfig struct {
 	// Empty array [] means no args (not "use defaults").
 	Args []string `json:"args"`
 
+	// Model is an explicit model pin passed to the runtime as --model <model>.
+	// For opencode this is REQUIRED to make the model pin deterministic: without
+	// it, opencode's runtime select-chain non-deterministically injects a cloud
+	// provider/model pin (e.g. a free cloud tier) that fails local-GPU admission
+	// and mints a zombie session (hq-g8ni). Set this to the mandatory local pin
+	// (format provider/model[#variant], e.g. "llama-local/qwen4-35b-a3b-strata").
+	// Empty (default) => no --model flag is passed (preserves prior behavior for
+	// agents whose model is carried in Args, e.g. claude cost tiers).
+	Model string `json:"model,omitempty"`
+
 	// Env are environment variables to set when starting the agent.
 	// These are merged with the standard GT_* variables.
 	// Used for agent-specific configuration like OPENCODE_PERMISSION.
@@ -848,6 +858,18 @@ func (rc *RuntimeConfig) BuildCommand() string {
 	cmd := resolved.Command
 	args := resolved.Args
 
+	// hq-g8ni: pass an explicit --model pin for opencode so the model selection
+	// is deterministic. Without it, opencode's runtime select-chain can inject a
+	// cloud provider/model pin that fails local-GPU admission and mints a zombie
+	// session. The model is appended as a regular arg so the quoting loop below
+	// shell-quotes it (required when the pin carries a #variant suffix).
+	if resolved.Model != "" && isOpencodeRuntime(cmd) {
+		withModel := make([]string, 0, len(args)+2)
+		withModel = append(withModel, args...)
+		withModel = append(withModel, "--model", resolved.Model)
+		args = withModel
+	}
+
 	// Combine command and args, quoting any that contain shell metacharacters
 	if len(args) > 0 {
 		quoted := make([]string, len(args))
@@ -913,6 +935,13 @@ func (rc *RuntimeConfig) BuildArgsWithPrompt(prompt string) []string {
 	resolved := normalizeRuntimeConfig(rc)
 	args := append([]string{resolved.Command}, resolved.Args...)
 
+	// hq-g8ni: explicit --model pin for opencode (deterministic model selection;
+	// see RuntimeConfig.Model). Exec path — args are passed as a slice, so the
+	// model value is used verbatim (no shell quoting).
+	if resolved.Model != "" && isOpencodeRuntime(resolved.Command) {
+		args = append(args, "--model", resolved.Model)
+	}
+
 	p := prompt
 	if p == "" {
 		p = resolved.InitialPrompt
@@ -932,6 +961,15 @@ func (rc *RuntimeConfig) BuildArgsWithPrompt(prompt string) []string {
 	}
 
 	return args
+}
+
+// isOpencodeRuntime reports whether the command is the opencode runtime,
+// matching both the bare name and absolute/relative paths (e.g.
+// "/home/user/.opencode/bin/opencode"). Used to gate opencode-specific flags
+// such as --model (hq-g8ni) so a model pin is only injected into opencode
+// spawns, never into other runtimes that carry their model in Args.
+func isOpencodeRuntime(command string) bool {
+	return command == "opencode" || filepath.Base(command) == "opencode"
 }
 
 func normalizeRuntimeConfig(rc *RuntimeConfig) *RuntimeConfig {
