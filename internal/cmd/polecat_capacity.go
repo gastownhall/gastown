@@ -213,7 +213,10 @@ func polecatCapacitySnapshotForTownNoCleanup(townRoot string) (polecatCapacitySn
 		}
 
 		rigBeads := beads.New(rigPath)
-		agents, err := rigBeads.ListAgentBeads()
+		// Agent beads live in the town/hq DB (every lifecycle write routes via
+		// ForAgentBead). Reading them from the rig DB misses hq-only beads and
+		// phantom-blocks polecat capacity (recovery recurrence class, ga-63q).
+		agents, err := rigBeads.ForAgentBead().ListAgentBeads()
 		if err != nil {
 			return snapshot, fmt.Errorf("listing agent beads for %s capacity: %w", rigName, err)
 		}
