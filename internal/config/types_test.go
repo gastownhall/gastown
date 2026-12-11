@@ -651,6 +651,32 @@ func TestRuntimeConfigModelPinOpencode(t *testing.T) {
 		}
 	})
 
+	t.Run("opencode model pin uses interactive mini subcommand (hq-g8ni corrected shape)", func(t *testing.T) {
+		// opencode v2.5.1 accepts --model ONLY under a subcommand. The polecat
+		// spawn must use the INTERACTIVE `mini` interface: headless `opencode run`
+		// exits after the prompt (crash-loops a polecat that needs a live pane for
+		// IsRuntimeRunning/nudge delivery), and top-level `opencode` rejects
+		// --model outright (exit 1). Verify every builder emits
+		// `opencode mini --model <pin>` so the pin is deterministic AND the
+		// polecat stays alive. Reverting the mini insert makes this FAIL.
+		rc := &RuntimeConfig{Command: "opencode", Args: []string{}, Model: strataPin, PromptMode: "arg"}
+
+		cmd := rc.BuildCommand()
+		if !strings.HasPrefix(cmd, "opencode mini") || !strings.Contains(cmd, "--model") {
+			t.Errorf("BuildCommand() = %q, should be `opencode mini --model <pin>` (hq-g8ni corrected)", cmd)
+		}
+
+		withPrompt := rc.BuildCommandWithPrompt("gt prime")
+		if !strings.HasPrefix(withPrompt, "opencode mini") || !strings.Contains(withPrompt, "--model") || !strings.Contains(withPrompt, "--prompt") {
+			t.Errorf("BuildCommandWithPrompt() = %q, should be `opencode mini --model <pin> --prompt <prompt>`", withPrompt)
+		}
+
+		args := rc.BuildArgsWithPrompt("gt prime")
+		if len(args) < 2 || args[0] != "opencode" || args[1] != "mini" {
+			t.Errorf("BuildArgsWithPrompt() = %v, should start [opencode mini ...]", args)
+		}
+	})
+
 	t.Run("BuildCommand omits --model for opencode when Model empty", func(t *testing.T) {
 		rc := &RuntimeConfig{Command: "opencode", Args: []string{}}
 		got := rc.BuildCommand()

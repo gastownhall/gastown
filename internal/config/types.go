@@ -858,13 +858,18 @@ func (rc *RuntimeConfig) BuildCommand() string {
 	cmd := resolved.Command
 	args := resolved.Args
 
-	// hq-g8ni: pass an explicit --model pin for opencode so the model selection
-	// is deterministic. Without it, opencode's runtime select-chain can inject a
-	// cloud provider/model pin that fails local-GPU admission and mints a zombie
-	// session. The model is appended as a regular arg so the quoting loop below
-	// shell-quotes it (required when the pin carries a #variant suffix).
+	// hq-g8ni (corrected): opencode v2.5.1 accepts --model ONLY under a
+	// subcommand. The interactive `mini` interface is the correct carrier: it
+	// keeps the polecat LIVE in its tmux pane (headless `opencode run` exits
+	// after the prompt, which would crash-loop the polecat — gt requires a live
+	// process for IsRuntimeRunning / nudge delivery), while top-level `opencode`
+	// rejects --model outright (exit 1). So emit `opencode mini --model <pin>`:
+	// interactive (stays alive) AND deterministically pinned. The model is
+	// appended as a regular arg so the quoting loop below shell-quotes it
+	// (required when the pin carries a #variant suffix).
 	if resolved.Model != "" && isOpencodeRuntime(cmd) {
-		withModel := make([]string, 0, len(args)+2)
+		withModel := make([]string, 0, len(args)+3)
+		withModel = append(withModel, "mini")
 		withModel = append(withModel, args...)
 		withModel = append(withModel, "--model", resolved.Model)
 		args = withModel
@@ -935,11 +940,16 @@ func (rc *RuntimeConfig) BuildArgsWithPrompt(prompt string) []string {
 	resolved := normalizeRuntimeConfig(rc)
 	args := append([]string{resolved.Command}, resolved.Args...)
 
-	// hq-g8ni: explicit --model pin for opencode (deterministic model selection;
-	// see RuntimeConfig.Model). Exec path — args are passed as a slice, so the
-	// model value is used verbatim (no shell quoting).
+	// hq-g8ni (corrected): opencode accepts --model only under a subcommand; use
+	// the interactive `mini` interface (headless `opencode run` exits after the
+	// prompt and would crash-loop the polecat; top-level `opencode` rejects
+	// --model). Exec path — args are a slice, so values are verbatim (no quoting).
 	if resolved.Model != "" && isOpencodeRuntime(resolved.Command) {
-		args = append(args, "--model", resolved.Model)
+		withModel := make([]string, 0, len(resolved.Args)+4)
+		withModel = append(withModel, resolved.Command, "mini")
+		withModel = append(withModel, resolved.Args...)
+		withModel = append(withModel, "--model", resolved.Model)
+		args = withModel
 	}
 
 	p := prompt
