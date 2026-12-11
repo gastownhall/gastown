@@ -740,6 +740,16 @@ type RuntimeConfig struct {
 	// Empty array [] means no args (not "use defaults").
 	Args []string `json:"args"`
 
+	// Model is an explicit model pin passed to the runtime as --model <model>.
+	// For opencode this is REQUIRED to make the model pin deterministic: without
+	// it, opencode's runtime select-chain non-deterministically injects a cloud
+	// provider/model pin (e.g. a free cloud tier) that fails local-GPU admission
+	// and mints a zombie session (hq-g8ni). Set this to the mandatory local pin
+	// (format provider/model[#variant], e.g. "llama-local/qwen4-35b-a3b-strata").
+	// Empty (default) => no --model flag is passed (preserves prior behavior for
+	// agents whose model is carried in Args, e.g. claude cost tiers).
+	Model string `json:"model,omitempty"`
+
 	// Env are environment variables to set when starting the agent.
 	// These are merged with the standard GT_* variables.
 	// Used for agent-specific configuration like OPENCODE_PERMISSION.
@@ -848,6 +858,23 @@ func (rc *RuntimeConfig) BuildCommand() string {
 	cmd := resolved.Command
 	args := resolved.Args
 
+	// hq-g8ni (corrected): opencode v2.5.1 accepts --model ONLY under a
+	// subcommand. The interactive `mini` interface is the correct carrier: it
+	// keeps the polecat LIVE in its tmux pane (headless `opencode run` exits
+	// after the prompt, which would crash-loop the polecat — gt requires a live
+	// process for IsRuntimeRunning / nudge delivery), while top-level `opencode`
+	// rejects --model outright (exit 1). So emit `opencode mini --model <pin>`:
+	// interactive (stays alive) AND deterministically pinned. The model is
+	// appended as a regular arg so the quoting loop below shell-quotes it
+	// (required when the pin carries a #variant suffix).
+	if resolved.Model != "" && isOpencodeRuntime(cmd) {
+		withModel := make([]string, 0, len(args)+3)
+		withModel = append(withModel, "mini")
+		withModel = append(withModel, args...)
+		withModel = append(withModel, "--model", resolved.Model)
+		args = withModel
+	}
+
 	// Combine command and args, quoting any that contain shell metacharacters
 	if len(args) > 0 {
 		quoted := make([]string, len(args))
@@ -913,6 +940,18 @@ func (rc *RuntimeConfig) BuildArgsWithPrompt(prompt string) []string {
 	resolved := normalizeRuntimeConfig(rc)
 	args := append([]string{resolved.Command}, resolved.Args...)
 
+	// hq-g8ni (corrected): opencode accepts --model only under a subcommand; use
+	// the interactive `mini` interface (headless `opencode run` exits after the
+	// prompt and would crash-loop the polecat; top-level `opencode` rejects
+	// --model). Exec path — args are a slice, so values are verbatim (no quoting).
+	if resolved.Model != "" && isOpencodeRuntime(resolved.Command) {
+		withModel := make([]string, 0, len(resolved.Args)+4)
+		withModel = append(withModel, resolved.Command, "mini")
+		withModel = append(withModel, resolved.Args...)
+		withModel = append(withModel, "--model", resolved.Model)
+		args = withModel
+	}
+
 	p := prompt
 	if p == "" {
 		p = resolved.InitialPrompt
@@ -932,6 +971,15 @@ func (rc *RuntimeConfig) BuildArgsWithPrompt(prompt string) []string {
 	}
 
 	return args
+}
+
+// isOpencodeRuntime reports whether the command is the opencode runtime,
+// matching both the bare name and absolute/relative paths (e.g.
+// "/home/user/.opencode/bin/opencode"). Used to gate opencode-specific flags
+// such as --model (hq-g8ni) so a model pin is only injected into opencode
+// spawns, never into other runtimes that carry their model in Args.
+func isOpencodeRuntime(command string) bool {
+	return command == "opencode" || filepath.Base(command) == "opencode"
 }
 
 func normalizeRuntimeConfig(rc *RuntimeConfig) *RuntimeConfig {

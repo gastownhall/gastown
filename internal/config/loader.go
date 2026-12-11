@@ -1868,6 +1868,7 @@ func fillRuntimeDefaults(rc *RuntimeConfig) *RuntimeConfig {
 	result := &RuntimeConfig{
 		Provider:      rc.Provider,
 		Command:       rc.Command,
+		Model:         rc.Model,
 		InitialPrompt: rc.InitialPrompt,
 		PromptMode:    rc.PromptMode,
 		ResolvedAgent: rc.ResolvedAgent,
