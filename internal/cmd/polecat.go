@@ -498,7 +498,11 @@ func runPolecatList(cmd *cobra.Command, args []string) error {
 			fmt.Fprintf(os.Stderr, "warning: failed to list polecats in %s: %v\n", r.Name, err)
 			continue
 		}
-		agents, agentErr := bd.ListAgentBeads()
+		// Agent beads live in the town/hq DB (every lifecycle write routes via
+		// ForAgentBead). Reading them from the rig DB misses hq-only beads and
+		// phantom-blocks the polecat list with NEEDS_RECOVERY (census mismatch,
+		// ga-9bw sibling of 03517efe).
+		agents, agentErr := bd.ForAgentBead().ListAgentBeads()
 		if agentErr != nil {
 			fmt.Fprintf(os.Stderr, "warning: failed to list agent beads in %s: %v\n", r.Name, agentErr)
 			agents = nil
