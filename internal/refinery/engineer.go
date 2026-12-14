@@ -1383,12 +1383,30 @@ func (e *Engineer) HandleMRInfoSuccess(mr *MRInfo, result ProcessResult) bool {
 
 	// 1. Close source issue with reference to MR. Resolve before MR close clears
 	// active_mr, then close after the real merge success has been recorded.
-	closeMergedWorkBead(e.beads, nil, e.output, mergedWorkBeadCloseRequest{
+	sourceResult := closeMergedWorkBead(e.beads, nil, e.output, mergedWorkBeadCloseRequest{
 		MRID:        mr.ID,
 		Target:      mr.Target,
 		SourceIssue: workBeadID,
 		MergeCommit: result.MergeCommit,
 	})
+
+	// POST-MERGE VERIFICATION (hq-ygnk): Verify that closes actually persisted
+	// before reporting success. This prevents the FALSE-GREEN bug where close
+	// operations appear to succeed but don't persist to the authoritative store.
+	// Per acceptance criteria: "post-merge close either persists (verifiable at
+	// the authoritative store layer) or exits nonzero with a loud error."
+	if !e.isSyntheticMergeMechanicsMR(mr) && mr.ID != "" {
+		if err := verifyBeadClosed(e.beads, mr.ID); err != nil {
+			_, _ = fmt.Fprintf(e.output, "[Engineer] Post-merge verification FAILED for MR %s: %v\n", mr.ID, err)
+			return false
+		}
+	}
+	if sourceResult.Closed && sourceResult.WorkBeadID != "" {
+		if err := verifyBeadClosed(e.beads, sourceResult.WorkBeadID); err != nil {
+			_, _ = fmt.Fprintf(e.output, "[Engineer] Post-merge verification FAILED for source issue %s: %v\n", sourceResult.WorkBeadID, err)
+			return false
+		}
+	}
 
 	// 1.2. Close conflict-resolution tasks that this land has made moot (hq-jnap).
 	// Conflict beads otherwise outlive the successful re-land of their content

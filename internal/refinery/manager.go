@@ -823,6 +823,22 @@ func (m *Manager) postMergeMR(b *beads.Beads, mr *MergeRequest) (*PostMergeResul
 	result.SourceIssueClosed = sourceResult.Closed
 	result.SourceIssueNotFound = sourceResult.NotFound
 
+	// POST-MERGE VERIFICATION (hq-ygnk): Verify that closes actually persisted
+	// before reporting success. This prevents the FALSE-GREEN bug where close
+	// operations appear to succeed but don't persist to the authoritative store.
+	// Per acceptance criteria: "post-merge close either persists (verifiable at
+	// the authoritative store layer) or exits nonzero with a loud error."
+	if result.MRClosed {
+		if err := verifyBeadClosed(b, mr.ID); err != nil {
+			return result, fmt.Errorf("post-merge verification failed for MR bead %s: %w", mr.ID, err)
+		}
+	}
+	if result.SourceIssueClosed && result.SourceIssueID != "" {
+		if err := verifyBeadClosed(b, result.SourceIssueID); err != nil {
+			return result, fmt.Errorf("post-merge verification failed for source issue %s: %w", result.SourceIssueID, err)
+		}
+	}
+
 	return result, nil
 }
 
