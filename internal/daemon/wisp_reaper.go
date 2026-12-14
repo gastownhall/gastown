@@ -76,6 +76,89 @@ func wispDeleteAge(config *DaemonPatrolConfig) time.Duration {
 	return defaultWispDeleteAge
 }
 
+// reaperGateScan is the outcome of the scan-first dispatch gate (hq-bord).
+type reaperGateScan struct {
+	Databases       int // databases scanned (those with a reaper schema)
+	TotalCandidates int // sum of all work counters across databases
+	OpenWisps       int // sum of open wisps, kept for the alert-threshold check
+}
+
+// scanCandidates sums every candidate counter in a ScanResult that indicates
+// actual work: stale wisps to reap, closed molecule steps to close, old closed
+// wisps to purge, old closed mail to purge, and stale issues to auto-close.
+// OpenWisps is deliberately NOT work: a database with open wisps that are all
+// inside their age windows has nothing for a reaper cycle to do.
+func scanCandidates(s *reaper.ScanResult) int {
+	if s == nil {
+		return 0
+	}
+	return s.ReapCandidates + s.MoleculeStepCandidates + s.PurgeCandidates +
+		s.MailCandidates + s.StaleCandidates
+}
+
+// reaperGateAllowsDispatch reports whether the timer-driven cycle should
+// proceed to Dog dispatch (hq-bord). Zero candidates across all scanned
+// databases skips the cycle (log-only); a scan error FAILS OPEN so a transient
+// Dolt hiccup never suppresses a cleanup cycle that might have had work.
+func reaperGateAllowsDispatch(gate reaperGateScan, scanErr error) bool {
+	if scanErr != nil {
+		return true
+	}
+	return gate.TotalCandidates > 0
+}
+
+// reaperGateScan runs the cheap read-only candidate scan that gates Dog
+// dispatch. It opens each configured (or discovered) database and counts
+// reap/molecule-step/purge/mail/stale candidates without modifying anything.
+// The same Scan() queries the Dog's `gt reaper scan` step runs, so gate counts
+// match what a dispatched cycle would find. Any database that fails to scan
+// returns an error: the caller must fail open rather than skip on uncertainty.
+func (d *Daemon) reaperGateScan(config *WispReaperConfig, maxAge, deleteAge time.Duration) (gate reaperGateScan, err error) {
+	// The gate runs in the daemon's main select loop, which has no global panic
+	// recovery: a panic here would take down the whole daemon. Fail open on
+	// panic (dispatch as before) rather than crash the town's scheduler.
+	defer func() {
+		if r := recover(); r != nil {
+			gate = reaperGateScan{}
+			err = fmt.Errorf("gate scan panic: %v", r)
+		}
+	}()
+
+	databases := config.Databases
+	host := d.doltServerHost()
+	if len(databases) == 0 {
+		databases = reaper.DiscoverDatabases(host, d.doltServerPort())
+	}
+
+	if len(databases) == 0 {
+		return gate, nil
+	}
+
+	port := d.doltServerPort()
+	for _, dbName := range databases {
+		if err := reaper.ValidateDBName(dbName); err != nil {
+			continue
+		}
+		db, err := reaper.OpenDB(host, port, dbName, 10*time.Second, 10*time.Second)
+		if err != nil {
+			return gate, fmt.Errorf("%s: connect: %w", dbName, err)
+		}
+		if ok, _ := reaper.HasReaperSchema(db); !ok {
+			db.Close()
+			continue
+		}
+		scan, err := reaper.Scan(db, dbName, maxAge, deleteAge, defaultMailDeleteAge, defaultStaleIssueAge)
+		db.Close()
+		if err != nil {
+			return gate, fmt.Errorf("%s: scan: %w", dbName, err)
+		}
+		gate.Databases++
+		gate.TotalCandidates += scanCandidates(scan)
+		gate.OpenWisps += scan.OpenWisps
+	}
+	return gate, nil
+}
+
 // reapWisps is the thin orchestrator for the wisp_reaper patrol.
 // It pours a mol-dog-reaper molecule, then dispatches a Dog to execute it.
 // The Dog reads the formula steps and calls `gt reaper` CLI helpers.
@@ -88,6 +171,25 @@ func (d *Daemon) reapWisps() {
 	config := d.patrolConfig.Patrols.WispReaper
 	maxAge := wispReaperMaxAge(d.patrolConfig)
 	deleteAge := wispDeleteAge(d.patrolConfig)
+
+	// Scan-first dispatch gate (hq-bord): the timer fires on a fixed interval
+	// regardless of whether the previous cycle found work, and the long tail of
+	// zero-candidate cycles each burned a full Dog session + report bead +
+	// Dolt commits. Run the cheap read-only scan first and dispatch only when
+	// there is actual work; otherwise skip the cycle (log-only). On scan error
+	// fail open and dispatch as before — cleanup must not be suppressed by a
+	// transient failure.
+	if gate, gateErr := d.reaperGateScan(config, maxAge, deleteAge); !reaperGateAllowsDispatch(gate, gateErr) {
+		if gate.OpenWisps > wispAlertThreshold {
+			d.logger.Printf("wisp_reaper: WARNING: %d open wisps exceed threshold %d — investigate wisp lifecycle",
+				gate.OpenWisps, wispAlertThreshold)
+		}
+		d.logger.Printf("wisp_reaper: scan found 0 candidates across %d database(s) (open=%d) — skipping cycle, no Dog dispatch",
+			gate.Databases, gate.OpenWisps)
+		return
+	} else if gateErr != nil {
+		d.logger.Printf("wisp_reaper: dispatch-gate scan failed (%v) — proceeding with dispatch (fail open)", gateErr)
+	}
 
 	vars := map[string]string{
 		"max_age":         maxAge.String(),

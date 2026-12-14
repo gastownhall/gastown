@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/steveyegge/gastown/internal/constants"
+	"github.com/steveyegge/gastown/internal/reaper"
 )
 
 func TestWispReaperInterval(t *testing.T) {
@@ -126,6 +127,89 @@ func TestDoltServerHostIgnoresStaleBeadsHost(t *testing.T) {
 	d := &Daemon{config: &Config{TownRoot: t.TempDir()}}
 	if got := d.doltServerHost(); got != "127.0.0.1" {
 		t.Fatalf("doltServerHost() = %q, want default localhost", got)
+	}
+}
+
+// TestScanCandidatesSumsAllWorkCounters guards the hq-bord dispatch gate's
+// work definition: every candidate counter that a reaper cycle would act on
+// counts, open-wisp counts alone do not.
+func TestScanCandidatesSumsAllWorkCounters(t *testing.T) {
+	full := &reaper.ScanResult{
+		ReapCandidates:         2,
+		MoleculeStepCandidates: 3,
+		PurgeCandidates:        4,
+		MailCandidates:         5,
+		StaleCandidates:        6,
+		OpenWisps:              50,
+	}
+	if got := scanCandidates(full); got != 20 {
+		t.Errorf("scanCandidates(full) = %d, want 20", got)
+	}
+
+	// Open wisps alone are not work: they are inside their age windows, so a
+	// dispatched cycle would find nothing to do (hq-bord zero-candidate case).
+	openOnly := &reaper.ScanResult{OpenWisps: 120}
+	if got := scanCandidates(openOnly); got != 0 {
+		t.Errorf("scanCandidates(open-only) = %d, want 0", got)
+	}
+
+	if got := scanCandidates(nil); got != 0 {
+		t.Errorf("scanCandidates(nil) = %d, want 0", got)
+	}
+}
+
+// TestReaperGateAllowsDispatch covers the hq-bord gate decision: dispatch only
+// when candidates exist; skip on zero; fail open on scan error.
+func TestReaperGateAllowsDispatch(t *testing.T) {
+	zero := reaperGateScan{Databases: 4, TotalCandidates: 0, OpenWisps: 10}
+	works := reaperGateScan{Databases: 4, TotalCandidates: 1, OpenWisps: 10}
+
+	if reaperGateAllowsDispatch(zero, nil) {
+		t.Error("zero candidates with clean scan must skip the cycle")
+	}
+	if !reaperGateAllowsDispatch(works, nil) {
+		t.Error("nonzero candidates must dispatch")
+	}
+	// Fail open: a transient scan error must never suppress cleanup, even if
+	// the partial gate result looks empty.
+	if !reaperGateAllowsDispatch(zero, fmt.Errorf("dolt down")) {
+		t.Error("scan error must fail open (dispatch anyway)")
+	}
+	if !reaperGateAllowsDispatch(reaperGateScan{}, fmt.Errorf("partial")) {
+		t.Error("scan error with empty gate must fail open (dispatch anyway)")
+	}
+}
+
+// TestReapWispsGateRunsBeforePour guards the hq-bord gate placement: the
+// dispatch-gate scan must run before the molecule is poured, so a skipped
+// cycle leaves no formula wisp behind. Source-level guard in the style of
+// the reaper package's compile-time checks.
+func TestReapWispsGateRunsBeforePour(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("source-path guard uses forward slashes")
+	}
+	data, err := os.ReadFile("wisp_reaper.go")
+	if err != nil {
+		t.Fatalf("read wisp_reaper.go: %v", err)
+	}
+	source := string(data)
+	start := strings.Index(source, "func (d *Daemon) reapWisps()")
+	if start == -1 {
+		t.Fatal("could not find reapWisps() in source")
+	}
+	end := strings.Index(source[start:], "func (d *Daemon) dispatchReaperDog(")
+	if end == -1 {
+		t.Fatal("could not find dispatchReaperDog() after reapWisps()")
+	}
+	body := source[start : start+end]
+
+	gateIdx := strings.Index(body, "reaperGateScan(")
+	pourIdx := strings.Index(body, "pourDogMolecule(")
+	if gateIdx == -1 {
+		t.Fatal("reapWisps() no longer runs the dispatch-gate scan (hq-bord regression)")
+	}
+	if pourIdx == -1 || gateIdx > pourIdx {
+		t.Fatal("dispatch-gate scan must run before pourDogMolecule so skipped cycles leave no wisp")
 	}
 }
 
