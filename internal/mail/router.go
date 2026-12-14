@@ -955,6 +955,13 @@ func (r *Router) validateRecipient(identity string) error {
 		}
 	}
 
+	// An existing workspace directory is enough, and it also covers agents whose
+	// beads are missing (e.g., Dolt DB reset). Checking it before the bead
+	// queries avoids a sequential query of every rig's database on each send.
+	if r.townRoot != "" && r.validateAgentWorkspace(identity) {
+		return nil
+	}
+
 	// Query agents from town-level beads
 	agents := r.queryAgents("")
 
@@ -992,12 +999,6 @@ func (r *Router) validateRecipient(identity string) error {
 				routeQueryErr = fmt.Errorf("no agent found (query errors: %s)", strings.Join(queryErrors, "; "))
 			}
 		}
-	}
-
-	// Fall back to workspace directory validation. Agent beads may be missing
-	// (e.g., Dolt DB reset) even though the agent's workspace directory exists.
-	if r.townRoot != "" && r.validateAgentWorkspace(identity) {
-		return nil
 	}
 
 	if routeQueryErr != nil {
