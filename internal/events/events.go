@@ -55,9 +55,9 @@ const (
 	TypeMassDeath    = "mass_death"    // Multiple sessions died in short window
 
 	// Witness patrol events
-	TypePatrolStarted   = "patrol_started"
-	TypePolecatChecked  = "polecat_checked"
-	TypePolecatNudged   = "polecat_nudged"
+	TypePatrolStarted    = "patrol_started"
+	TypePolecatChecked   = "polecat_checked"
+	TypePolecatNudged    = "polecat_nudged"
 	TypeEscalationSent   = "escalation_sent"
 	TypeEscalationAcked  = "escalation_acked"
 	TypeEscalationClosed = "escalation_closed"
@@ -70,10 +70,11 @@ const (
 	TypeMergeSkipped = "merge_skipped"
 
 	// Scheduler events
-	TypeSchedulerEnqueue        = "scheduler_enqueue"         // Bead scheduled for deferred dispatch
-	TypeSchedulerDispatch       = "scheduler_dispatch"        // Bead dispatched from scheduler
-	TypeSchedulerDispatchFailed = "scheduler_dispatch_failed" // Bead dispatch failed (requeued)
-	TypeSchedulerCloseRetry     = "scheduler_close_retry"     // Context close needed last-resort attempt
+	TypeSchedulerEnqueue         = "scheduler_enqueue"          // Bead scheduled for deferred dispatch
+	TypeSchedulerDispatch        = "scheduler_dispatch"         // Bead dispatched from scheduler
+	TypeSchedulerDispatchFailed  = "scheduler_dispatch_failed"  // Bead dispatch failed (requeued)
+	TypeSchedulerCloseRetry      = "scheduler_close_retry"      // Context close needed last-resort attempt
+	TypeSchedulerCapacityStarved = "scheduler_capacity_starved" // Ready beads blocked by capacity with no verifiable live occupancy (hq-gs3g)
 )
 
 // EventsFile is the name of the raw events log.
@@ -366,5 +367,20 @@ func SchedulerDispatchFailedPayload(beadID, rig, errMsg string) map[string]inter
 		"bead":  beadID,
 		"rig":   rig,
 		"error": errMsg,
+	}
+}
+
+// SchedulerCapacityStarvedPayload creates a payload for capacity-starvation
+// alarm events (hq-gs3g): ready beads are blocked because capacity reads 0
+// while no live session / pending MR / reservation explains the occupancy.
+func SchedulerCapacityStarvedPayload(readyCount, max, working, recoveryBlocked, pendingMR, activeSessions int, readyBeads []string) map[string]interface{} {
+	return map[string]interface{}{
+		"ready_count":      readyCount,
+		"ready_beads":      readyBeads,
+		"max":              max,
+		"working":          working,
+		"recovery_blocked": recoveryBlocked,
+		"pending_mr":       pendingMR,
+		"active_sessions":  activeSessions,
 	}
 }

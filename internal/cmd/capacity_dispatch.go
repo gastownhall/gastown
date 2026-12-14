@@ -59,6 +59,104 @@ func resetCrossRigEscalationStateForTest() {
 	crossRigEscalationLast = map[string]time.Time{}
 }
 
+// capacityStarvationDebounce is the minimum interval between capacity-starvation
+// escalations. The daemon heartbeat re-runs dispatch every cycle; without
+// debouncing a persistently starved town would spawn an escalation subprocess
+// per tick. Store-side fingerprint dedup (gt escalate --fingerprint) bounds the
+// bead count across processes; this bounds the subprocess churn.
+const capacityStarvationDebounce = time.Hour
+
+// capacityStarvationEscalationState tracks the last escalation timestamp.
+// Process-local — debounce resets on daemon restart, which is fine: a new
+// process should be allowed to surface the issue once.
+var (
+	capacityStarvationMu   sync.Mutex
+	capacityStarvationLast time.Time
+)
+
+// shouldFireCapacityStarvationEscalation reports whether enough time has elapsed
+// since the last escalation to fire a new one. Updates the timestamp on a positive
+// answer.
+func shouldFireCapacityStarvationEscalation(now time.Time) bool {
+	capacityStarvationMu.Lock()
+	defer capacityStarvationMu.Unlock()
+	if !capacityStarvationLast.IsZero() && now.Sub(capacityStarvationLast) < capacityStarvationDebounce {
+		return false
+	}
+	capacityStarvationLast = now
+	return true
+}
+
+// resetCapacityStarvationStateForTest clears the debounce timestamp. Test-only.
+func resetCapacityStarvationStateForTest() {
+	capacityStarvationMu.Lock()
+	defer capacityStarvationMu.Unlock()
+	capacityStarvationLast = time.Time{}
+}
+
+// capacityStarvationAlarmWorthy reports whether the dispatch plan shows the
+// hq-gs3g starvation class: ready beads are waiting, capacity reads 0, and
+// nothing verifiable explains the occupancy — no live polecat session, no MR
+// pending in the merge queue, no admission in flight. Whatever holds the
+// capacity is then phantom/stale (dangling active_mr reference, stale recovery
+// flag, or a census/snapshot disagreement) and dispatch is silently dead until
+// an operator intervenes.
+//
+// Legitimate waits are suppressed: a live session (working polecat mid-task),
+// a pending MR (capacity held for review), or an in-flight reservation
+// (mid-admission) all explain the occupancy — ready beads waiting is normal
+// then, not an alarm.
+func capacityStarvationAlarmWorthy(plan *schedulerDispatchPlan) bool {
+	if plan == nil || plan.State.Paused || plan.MaxPolecats <= 0 {
+		return false
+	}
+	// Messaging-labeled beads are never dispatchable work; only real work
+	// beads count toward starvation.
+	ready, _ := capacity.FilterMessagingBeads(plan.Ready)
+	if len(ready) == 0 || plan.Capacity.Free > 0 {
+		return false
+	}
+	c := plan.Capacity
+	return c.ActiveSessions == 0 && c.PendingMR == 0 && c.Reservations == 0
+}
+
+// capacityStarvationEscalationFingerprint is the store-side duplicate
+// suppression key: while an open escalation carries it, repeated alarms are
+// suppressed by gt escalate instead of minting new beads.
+const capacityStarvationEscalationFingerprint = "scheduler:capacity-starved"
+
+// fireCapacityStarvationEscalation invokes `gt escalate` with HIGH severity.
+// Best effort — escalation failure is logged but does not block the dispatch
+// path. Mirrors fireCrossRigEscalation.
+var fireCapacityStarvationEscalation = func(snapshot polecatCapacitySnapshot, readyWorkBeadIDs []string) {
+	msg := fmt.Sprintf(
+		"capacity starvation: %d ready bead(s) blocked, capacity 0 free of %d (working=%d recovery_blocked=%d pending_mr=%d) with no live sessions, pending MRs, or reservations — occupancy is phantom/stale (hq-gs3g class); inspect `gt polecat list --all --json` and `gt scheduler status --json`",
+		len(readyWorkBeadIDs), snapshot.Max, snapshot.Working, snapshot.RecoveryBlocked, snapshot.PendingMR)
+	cmd := exec.Command("gt", "escalate",
+		"--severity", "high",
+		"--reason", "dispatch-starvation",
+		"--source", "scheduler",
+		"--fingerprint", capacityStarvationEscalationFingerprint,
+		msg)
+	if err := cmd.Run(); err != nil {
+		fmt.Fprintf(os.Stderr, "%s capacity-starvation escalation failed: %v\n", style.Warning.Render("⚠"), err)
+	}
+}
+
+// readyWorkBeadIDsForAlarm returns up to 5 ready work-bead IDs for the alarm
+// message/feed payload (bounded so the escalation description stays readable).
+func readyWorkBeadIDsForAlarm(ready []capacity.PendingBead) []string {
+	const maxListed = 5
+	ids := make([]string, 0, maxListed)
+	for _, b := range ready {
+		if len(ids) >= maxListed {
+			break
+		}
+		ids = append(ids, b.WorkBeadID)
+	}
+	return ids
+}
+
 // fireCrossRigEscalation invokes `gt escalate` with a MEDIUM severity. Best
 // effort — escalation failure is logged but does not block the dispatch path.
 var fireCrossRigEscalation = func(rig, prefix, beadID string) {
@@ -207,6 +305,15 @@ func dispatchScheduledWork(townRoot, actor string, batchOverride int, dryRun boo
 		return 0, nil
 	}
 
+	// Capacity-starvation alarm (hq-gs3g residual 1): ready beads are waiting,
+	// capacity reads 0, and nothing verifiable (live session / pending MR /
+	// reservation) explains the occupancy. Surface it loudly instead of letting
+	// dispatch die silently the way it did 2026-12-01→12-05 (ga-vae incident,
+	// 4 days of total dispatch starvation found only by a manual audit).
+	if capacityStarvationAlarmWorthy(dispatchPlan) {
+		reportCapacityStarvation(dispatchPlan, actor)
+	}
+
 	// Wire up the DispatchCycle
 	successfulRigs := make(map[string]bool)
 	// Track polecat names from dispatch results, keyed by context bead ID.
@@ -337,6 +444,27 @@ func printDispatchNoOp(report capacity.DispatchReport, snapshot polecatCapacityS
 	default:
 		fmt.Printf("\n%s No dispatchable beads (reason: %s, skipped: %d)\n",
 			style.Dim.Render("○"), report.Reason, report.Skipped)
+	}
+}
+
+// reportCapacityStarvation fires the capacity-starvation alarm (hq-gs3g):
+// a visible warning, a feed event for dashboards, and a debounced escalation
+// (store-side fingerprint dedup bounds bead count; process-local debounce
+// bounds subprocess churn). Best effort throughout — the alarm must never
+// break the dispatch path.
+func reportCapacityStarvation(dispatchPlan *schedulerDispatchPlan, actor string) {
+	ready, _ := capacity.FilterMessagingBeads(dispatchPlan.Ready)
+	ids := readyWorkBeadIDsForAlarm(ready)
+	snapshot := dispatchPlan.Capacity
+
+	fmt.Printf("%s Capacity starvation: %d ready bead(s) blocked, 0 free of %d (working: %d recovery_blocked: %d pending_mr: %d) with no live sessions, pending MRs, or reservations — occupancy is phantom/stale; inspect `gt polecat list --all --json` and `gt scheduler status --json`\n",
+		style.Warning.Render("⚠"), len(ready), snapshot.Max, snapshot.Working, snapshot.RecoveryBlocked, snapshot.PendingMR)
+
+	_ = events.LogFeed(events.TypeSchedulerCapacityStarved, actor,
+		events.SchedulerCapacityStarvedPayload(len(ready), snapshot.Max, snapshot.Working, snapshot.RecoveryBlocked, snapshot.PendingMR, snapshot.ActiveSessions, ids))
+
+	if shouldFireCapacityStarvationEscalation(time.Now()) {
+		fireCapacityStarvationEscalation(snapshot, ids)
 	}
 }
 
