@@ -1081,12 +1081,23 @@ func (m *Manager) AddWithOptions(name string, opts AddOptions) (_ *Polecat, retE
 	// HookBead is set atomically at creation time if provided (avoids cross-beads routing issues).
 	// Uses CreateOrReopenAgentBead to handle re-spawning with same name (GH #332).
 	// Retries with backoff — a polecat without an agent bead is untrackable (gt-94llt7).
+	//
+	// CleanupStatus starts at "clean" because the worktree was created moments
+	// ago from origin (fresh checkout: no uncommitted changes, no stash, no
+	// unpushed commits — a resumed branch was fetched from origin just above).
+	// Without this, a freshly pool-init'd idle polecat reads cleanup_status=<missing>,
+	// the workstate classifier blocks it NEEDS_RECOVERY, and phantom recovery
+	// blocks polecat capacity until the polecat works and self-reports (hq-gs3g
+	// residual 2). `gt done` overwrites this with the polecat's real self-report
+	// when work completes; the nuke path (ResetAgentBeadForReuse) clears it and
+	// re-spawn re-arms it here.
 	agentID := m.agentBeadID(name)
 	if err = m.createAgentBeadWithRetry(agentID, &beads.AgentFields{
-		RoleType:   "polecat",
-		Rig:        m.rig.Name,
-		AgentState: "spawning",
-		HookBead:   opts.HookBead, // Set atomically at spawn time
+		RoleType:      "polecat",
+		Rig:           m.rig.Name,
+		AgentState:    "spawning",
+		CleanupStatus: string(CleanupClean),
+		HookBead:      opts.HookBead, // Set atomically at spawn time
 	}); err != nil {
 		// Hard fail — an untrackable polecat is worse than no polecat
 		cleanupOnError()
