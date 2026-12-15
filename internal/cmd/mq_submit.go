@@ -333,8 +333,35 @@ func runMqSubmit(cmd *cobra.Command, args []string) error {
 	return nil
 }
 
+// resolveMQSubmitCommitSHA resolves the tip SHA of the branch being submitted
+// (GH#3032/wa-skj, ga-z5a). Resolution is strictly branch-specific — it never
+// falls back to HEAD or the default branch: a real-but-wrong SHA silently
+// breaks review-gate sha-chaining (ga-z5a wrong-sha variant, ga-wisp-0t2).
+//
+// Order:
+//  1. Local branch ref refs/heads/<branch> — the normal polecat work-copy case.
+//     verifyMQSubmitPushedBranch then requires the push target tip to match,
+//     so an unpushed or stale local branch fails the submit here.
+//  2. Push-target refs/heads/<branch> via ls-remote — a canonical rig clone
+//     (e.g. <town>/<rig>/refinery/rig) may hold only remote-tracking refs with
+//     no local branch ref (ga-z5a instance #3: "could not resolve submitted
+//     branch SHA" even though the branch was fetched+verified pre-submit, so
+//     the MR bead was created without commit_sha and the refinery rejected it
+//     with "missing submitted commit_sha"). The remote tip is the ground truth
+//     the refinery will merge, so stamping it keeps commit_sha recordable
+//     without HEAD/default-branch guessing.
 func resolveMQSubmitCommitSHA(g *git.Git, branch string) (string, error) {
-	return g.Rev(fmt.Sprintf("refs/heads/%s^{commit}", branch))
+	if sha, err := g.Rev(fmt.Sprintf("refs/heads/%s^{commit}", branch)); err == nil && sha != "" {
+		return sha, nil
+	}
+	tip, err := g.PushRemoteBranchTip("origin", branch)
+	if err != nil {
+		return "", fmt.Errorf("local ref refs/heads/%s not found and origin lookup failed: %w", branch, err)
+	}
+	if tip == "" {
+		return "", fmt.Errorf("branch %s not found locally or on origin", branch)
+	}
+	return tip, nil
 }
 
 func verifyMQSubmitPushedBranch(g *git.Git, branch, commitSHA string) error {
