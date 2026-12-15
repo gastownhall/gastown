@@ -1515,7 +1515,10 @@ func runDone(cmd *cobra.Command, args []string) (retErr error) {
 					prBodyBuilder.WriteString("---\n")
 					prBodyBuilder.WriteString(fmt.Sprintf("*Polecat: %s | Issue: %s*\n", worker, issueID))
 					prBody := prBodyBuilder.String()
+					// Draft keeps the held work unmergeable on GitHub until it is
+					// submitted to the merge queue; the Refinery marks it ready then.
 					ghCmd := exec.CommandContext(context.Background(), "gh", "pr", "create",
+						"--draft",
 						"--base", defaultBranch,
 						"--head", branch,
 						"--title", prTitle,

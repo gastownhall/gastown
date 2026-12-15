@@ -710,6 +710,14 @@ PR_JSON=$(gt mq pr-status <rig> <mr-bead-id> --json)
 PR_URL=$(echo "$PR_JSON" | jq -r '.pr.url // empty')
 ```
 
+A branch held with `--no-merge` already has a **draft** PR. Once its MR is
+submitted, mark that PR ready so CI runs and it can merge:
+```bash
+if [ "$(gh pr view "$PR_URL" --json isDraft -q .isDraft)" = "true" ]; then
+  gh pr ready "$PR_URL"
+fi
+```
+
 **Step 1.5 (pr only): VERIFY PR CREATED**
 
 ```bash
