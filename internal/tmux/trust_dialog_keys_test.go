@@ -37,3 +37,17 @@ func TestContainsWorkspaceTrustDialogCodexCapitalised(t *testing.T) {
 		t.Fatal("Codex 'Trust this folder?' dialog not detected")
 	}
 }
+
+func TestProjectMCPServerDialog(t *testing.T) {
+	decline := "  New MCP server found in this project: example-server\n    Use this MCP server\n    Use this and all future MCP servers in this project\n  ❯ Continue without using this MCP server\n  Enter to confirm · Esc to reject"
+	if !containsProjectMCPServerDialog(decline) || !projectMCPServerDialogDeclinePreselected(decline) {
+		t.Fatal("decline-preselected MCP dialog not recognised")
+	}
+	enable := "  New MCP server found in this project: example-server\n  ❯ Use this MCP server\n    Continue without using this MCP server"
+	if projectMCPServerDialogDeclinePreselected(enable) {
+		t.Fatal("must not confirm when enabling is pre-selected")
+	}
+	if blocker, ok := containsBlockingStartupDialog(decline); !ok || blocker != "project MCP server prompt" {
+		t.Fatalf("containsBlockingStartupDialog() = %q, %v", blocker, ok)
+	}
+}

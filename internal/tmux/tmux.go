@@ -1967,7 +1967,53 @@ func (t *Tmux) AcceptStartupDialogs(session string) error {
 	if err := t.AcceptBypassPermissionsWarning(session); err != nil {
 		return fmt.Errorf("bypass permissions warning: %w", err)
 	}
+	if err := t.AcceptProjectMCPServerDialog(session); err != nil {
+		return fmt.Errorf("project MCP server dialog: %w", err)
+	}
 	return nil
+}
+
+// AcceptProjectMCPServerDialog dismisses Claude Code's "New MCP server found
+// in this project" prompt by confirming its pre-selected "Continue without
+// using this MCP server" option. It never enables a server; if another option
+// is pre-selected it sends nothing and CheckStartupBlocked reports the prompt.
+func (t *Tmux) AcceptProjectMCPServerDialog(session string) error {
+	deadline := time.Now().Add(constants.DialogPollTimeout)
+	for time.Now().Before(deadline) {
+		content, err := t.CapturePane(session, 30)
+		if err != nil {
+			time.Sleep(constants.DialogPollInterval)
+			continue
+		}
+		if containsProjectMCPServerDialog(content) {
+			if projectMCPServerDialogDeclinePreselected(content) {
+				if _, err := t.run("send-keys", "-t", session, "Enter"); err != nil {
+					return err
+				}
+				time.Sleep(500 * time.Millisecond)
+			}
+			return nil
+		}
+		if containsPromptIndicator(content) {
+			return nil
+		}
+		time.Sleep(constants.DialogPollInterval)
+	}
+	return nil
+}
+
+func containsProjectMCPServerDialog(content string) bool {
+	return strings.Contains(content, "New MCP server found in this project")
+}
+
+func projectMCPServerDialogDeclinePreselected(content string) bool {
+	for _, line := range strings.Split(content, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "❯") && strings.Contains(trimmed, "Continue without using this MCP server") {
+			return true
+		}
+	}
+	return false
 }
 
 // CheckStartupBlocked fails fast when a known interactive startup modal is
@@ -2073,6 +2119,9 @@ func containsBlockingStartupDialog(content string) (string, bool) {
 	if strings.Contains(content, "Bypass Permissions mode") {
 		return "bypass permissions prompt", true
 	}
+	if containsProjectMCPServerDialog(content) {
+		return "project MCP server prompt", true
+	}
 	return "", false
 }
 
@@ -2094,6 +2143,7 @@ func lastStartupBlockerLine(content string) int {
 		"Quick safety check",
 		"Do you trust the contents of this directory?",
 		"Bypass Permissions mode",
+		"New MCP server found in this project",
 	}
 	last := -1
 	for i, line := range strings.Split(content, "\n") {
