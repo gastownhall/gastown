@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"os/exec"
 	"strconv"
 	"strings"
@@ -123,10 +124,31 @@ func (g *Git) pullRequestTargetRepo(explicit string) (string, error) {
 	return repo, nil
 }
 
+// isGitHubHost reports whether host serves the GitHub API: github.com,
+// GitHub Enterprise Cloud (*.ghe.com), or the host named by GH_HOST.
+func isGitHubHost(host string) bool {
+	host = strings.ToLower(strings.TrimSpace(host))
+	if host == "" {
+		return false
+	}
+	if host == "github.com" || strings.HasSuffix(host, ".ghe.com") {
+		return true
+	}
+	return strings.EqualFold(host, strings.TrimSpace(os.Getenv("GH_HOST")))
+}
+
+func githubHostFromRemoteURL(raw string) string {
+	host, _, _ := strings.Cut(normalizeGitRemoteURL(raw), "/")
+	if isGitHubHost(host) {
+		return host
+	}
+	return ""
+}
+
 func githubRepoFromRemoteURL(raw string) (string, error) {
 	normalized := normalizeGitRemoteURL(raw)
-	path, ok := strings.CutPrefix(normalized, "github.com/")
-	if !ok {
+	host, path, ok := strings.Cut(normalized, "/")
+	if !ok || !isGitHubHost(host) {
 		return "", fmt.Errorf("remote is not a GitHub repo: %q", strings.TrimSpace(raw))
 	}
 	parts := strings.Split(path, "/")
@@ -194,6 +216,13 @@ func (g *Git) lookupPullRequestByQualifiedHead(targetRepo, headOwner, branch, he
 func (g *Git) runGH(args ...string) ([]byte, error) {
 	cmd := exec.Command("gh", args...)
 	cmd.Dir = g.workDir
+	if strings.TrimSpace(os.Getenv("GH_HOST")) == "" {
+		if origin, err := g.RemoteURL("origin"); err == nil {
+			if host := githubHostFromRemoteURL(origin); host != "" && host != "github.com" {
+				cmd.Env = append(os.Environ(), "GH_HOST="+host)
+			}
+		}
+	}
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", strings.TrimSpace(string(out)), err)
@@ -246,8 +275,12 @@ func validatePullRequestHead(pr *PullRequestInfo, headSHA string) error {
 }
 
 func githubRepoFromPullURL(raw string) (string, bool) {
-	path, ok := strings.CutPrefix(strings.TrimSpace(raw), "https://github.com/")
+	rest, ok := strings.CutPrefix(strings.TrimSpace(raw), "https://")
 	if !ok {
+		return "", false
+	}
+	host, path, ok := strings.Cut(rest, "/")
+	if !ok || !isGitHubHost(host) {
 		return "", false
 	}
 	parts := strings.Split(path, "/")

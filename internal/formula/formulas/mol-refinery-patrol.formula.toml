@@ -749,6 +749,16 @@ Then skip to Step 4 (archive mail) and continue patrol.
 
 **Step 1.7 (pr only): CHECK REVIEW APPROVAL STATUS (gas-fk4)**
 
+Read the review decision first (command below). A `CHANGES_REQUESTED`
+decision always sends FIX_NEEDED, whatever require_review says.
+
+**If require_review = "false" ({{require_review}}):** do not wait for an
+approval. Any other decision, including empty, proceeds to **If APPROVED**
+below. The branch protection rules and any open blockers on the source issue
+(for example a Beads human gate) remain the gate; MRs blocked by open tasks
+are never processed.
+
+**If require_review = "true":**
 ⚠️ **DO NOT merge a PR that has not been explicitly approved.**
 Plain review comments (COMMENTED) are NOT approval. Only an explicit
 "APPROVED" reviewDecision allows the merge to proceed.
