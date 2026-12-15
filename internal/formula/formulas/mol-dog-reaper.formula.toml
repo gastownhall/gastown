@@ -45,9 +45,29 @@ The Dog should watch for and flag:
 NOT anomalies (do NOT escalate these):
 - Scan/reap count mismatch (scan finds N, reap closes M < N): this is a benign
   race condition — the witness closes wisps for dead sessions concurrently.
-  This is expected behavior, not a bug."""
+  This is expected behavior, not a bug.
+
+## Liveness Floor (hq-jhls law; incident hq-8h1h, mirror beads ga-18t/hq-bord; staleness fix hq-nk8s)
+
+Beads with status=hooked or in_progress are live work BY DEFINITION (mayor
+ruling 2026-12-06 21:49Z): reap and auto-close must never close them. The
+gt binary defends this in depth:
+
+- since eb5b60f the candidate SQL excludes status=hooked
+  (TestReapExcludesHookedWisps);
+- since hq-nk8s stale-wisp candidates must ALSO be quiet for the whole
+  max_age window (COALESCE(updated_at, created_at) < cutoff): a bead
+  created long ago but updated recently — the xw9v shape: live anchor,
+  ancient created_at — is never a candidate at the source.
+
+This formula keeps the hook-census guard ANYWAY as defense-in-depth: an
+in_progress WISP bead abandoned past max_age sets a db-level REFUSE. A
+false refusal is acceptable; a lost anchor is not (hq-8h1h reaped 3 live
+patrol anchors: 4 recovery actions + rival-wisp spawns, hq-53e family).
+The report step's census-integrity check is the regression tripwire for
+the binary's hooked exclusion."""
 formula = "mol-dog-reaper"
-version = 3
+version = 4
 
 [squash]
 trigger = "on_complete"
@@ -89,12 +109,68 @@ gt reaper scan --db=<name> \\
 **Exit criteria:** Scan complete, candidates identified, anomalies flagged."""
 
 [[steps]]
+id = "hook-census"
+title = "Enumerate the hook census (live beads); set per-db REFUSE flags"
+needs = ["scan"]
+description = """
+A bead whose status is hooked or in_progress is live work BY DEFINITION
+(mayor ruling 2026-12-06 21:49Z). The REFUSE rule below is scoped to what
+`gt reaper reap` can actually touch (wisps) and measures staleness by LAST
+ACTIVITY, not by age (hq-nk8s: the old oldest-timestamp rule read live
+anchors — created long ago, updated today — as stale and REFUSED the whole
+db every cycle, starving the candidate backlog for days).
+
+**1. Census every database (bd from that store's context):**
+```bash
+cd /gt       && bd list --json --status hooked,in_progress   # hq store
+cd /gt/game  && bd list --json --status hooked,in_progress   # game store
+cd /gt/beads && bd list --json --status hooked,in_progress   # beads store
+```
+(Adjust the store paths to the town's rigs; census every production store
+the same way.)
+
+**2. Classify each census row:**
+- WISP row: the JSON row carries an `ephemeral` field (issue rows do not);
+  the `-wisp-` infix in the id is a secondary signal. When a row is
+  ambiguous, treat it as a wisp — REFUSE is the safe direction.
+- Last activity: `updated_at` (fall back to `created_at` when missing).
+
+**3. Per-database REFUSE flag.** A census bead sets REFUSE for its database
+ONLY when ALL of these hold:
+- it is a wisp row (see above);
+- its status is `in_progress` — hooked beads NEVER set REFUSE: the
+  candidate SQL excludes them since eb5b60f (ga-18t precedent), and the
+  report step's census-integrity check is the tripwire for that exclusion;
+- its LAST ACTIVITY is older than {{max_age}} — an abandoned live wisp the
+  candidate SQL could still target.
+
+Issue rows (bug/task/feature/... — no `ephemeral` field) never set REFUSE:
+`gt reaper reap` only touches the wisps table. Recently updated wisp rows
+never set REFUSE either: the reaper's last-activity floor
+(COALESCE(updated_at, created_at) < cutoff) already excludes them from
+candidacy at the source (hq-nk8s).
+
+REFUSE means: skip `gt reaper reap` for that database this cycle and
+```bash
+gt escalate "Reaper hook-census REFUSE: db=<name> census inside reap window" -s MEDIUM
+```
+Record census IDs and REFUSE decisions in the cycle report.
+
+**Exit criteria:** Census taken per db; REFUSE flag set or explicitly
+cleared for every database."""
+
+[[steps]]
 id = "reap"
 title = "Reap stale wisps"
-needs = ["scan"]
+needs = ["hook-census"]
 description = """
 Close wisps past max_age whose parent molecule is closed or missing, and close
 step-wisps immediately when their parent molecule is already closed.
+
+Stale-wisp candidates carry a last-activity floor (hq-nk8s): a wisp updated
+within max_age is live work (xw9v shape) and is never a candidate, however
+old its created_at is. The closed-molecule-step path is parent-status driven
+and unaffected.
 
 **1. For each database with `reap_candidates` or `molecule_step_candidates`:**
 ```bash
@@ -218,7 +294,23 @@ Generate summary and signal completion.
 gt escalate "Reaper anomalies detected" -s MEDIUM -m "<anomaly details>"
 ```
 
-**Exit criteria:** Report generated, anomalies escalated if any."""
+**3. Census integrity check (post-cycle, hq-jhls):** Re-run the hook
+census (hook-census step). If ANY bead that was hooked/in_progress at
+census time is now CLOSED, that is the incident shape (hq-8h1h). Recover
+immediately with the established recipe (2026-12-06 21:49Z):
+```bash
+bd reopen <id>       # then re-hook for its agent
+gt hook <id> <agent> # e.g. gt hook <id> hq-deacon
+gt escalate -s HIGH "Reaper cycle closed live census bead <id>"
+```
+State the recovery in the report; never silently skip it.
+
+**4. REFUSE transparency:** every REFUSE decision from the hook-census
+step must appear in the report with its census bead ids — a refusal that
+is invisible is indistinguishable from a starvation bug (hq-bord).
+
+**Exit criteria:** Report generated, anomalies escalated if any, census
+integrity proven (or recoveries executed + escalated), refusals visible."""
 
 [vars]
 [vars.max_age]

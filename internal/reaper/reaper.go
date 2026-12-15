@@ -389,10 +389,15 @@ func Scan(db *sql.DB, dbName string, maxAge, purgeAge, mailDeleteAge, staleIssue
 	// agent beads, otherwise scan can report candidates that reap will never close.
 	// Uses LEFT JOIN anti-pattern instead of correlated EXISTS to avoid O(n*m) cost (gt-jd1z).
 	// Closed-molecule steps are counted separately above and excluded here so counts stay disjoint.
+	// Last-activity floor (hq-nk8s): candidates must ALSO be quiet for the whole
+	// max_age window (COALESCE(updated_at, created_at) < cutoff). A bead created
+	// long ago but updated recently is live work (the xw9v shape) and must never
+	// become a candidate, even when its created_at age exceeds max_age.
 	reapQuery := fmt.Sprintf(
-		"SELECT COUNT(*) FROM wisps w %s %s %s WHERE %s AND w.created_at < ? AND w.issue_type != 'agent' AND %s AND closed_molecule_step.issue_id IS NULL%s",
+		"SELECT COUNT(*) FROM wisps w %s %s %s WHERE %s AND w.created_at < ? AND COALESCE(w.updated_at, w.created_at) < ? AND w.issue_type != 'agent' AND %s AND closed_molecule_step.issue_id IS NULL%s",
 		parentJoin, moleculeStepExcludeJoin, mr.join, reapableWispStatusWhere, parentWhere, mr.where)
-	if err := db.QueryRowContext(ctx, reapQuery, now.Add(-maxAge)).Scan(&result.ReapCandidates); err != nil {
+	cutoff := now.Add(-maxAge)
+	if err := db.QueryRowContext(ctx, reapQuery, cutoff, cutoff).Scan(&result.ReapCandidates); err != nil {
 		return nil, fmt.Errorf("count reap candidates: %w", err)
 	}
 
@@ -496,12 +501,16 @@ func Reap(db *sql.DB, dbName string, maxAge time.Duration, dryRun bool) (*ReapRe
 	// max-age counts exclude them to keep dry-run and scan counts disjoint.
 	// Exclude gt:merge-request-labeled wisps (ga-g2o): MR wisps must survive reaping
 	// even when stale — they are the durable record of an open merge request.
+	// Last-activity floor (hq-nk8s): candidates must be quiet for the whole max_age
+	// window (COALESCE(updated_at, created_at) < cutoff), mirroring Scan's count —
+	// a bead created long ago but updated recently is live work (the xw9v shape)
+	// and must never be closed by age alone.
 	mr, err := newMrExclusion(ctx, db)
 	if err != nil {
 		return nil, err
 	}
 	whereClause := fmt.Sprintf(
-		"%s AND w.created_at < ? AND w.issue_type != 'agent' AND %s AND closed_molecule_step.issue_id IS NULL%s",
+		"%s AND w.created_at < ? AND COALESCE(w.updated_at, w.created_at) < ? AND w.issue_type != 'agent' AND %s AND closed_molecule_step.issue_id IS NULL%s",
 		reapableWispStatusWhere, parentWhere, mr.where)
 
 	result := &ReapResult{Database: dbName, DryRun: dryRun}
@@ -514,7 +523,7 @@ func Reap(db *sql.DB, dbName string, maxAge time.Duration, dryRun bool) (*ReapRe
 			return nil, fmt.Errorf("dry-run molecule step count: %w", err)
 		}
 		countQuery := fmt.Sprintf("SELECT COUNT(*) FROM wisps w %s %s %s WHERE %s", parentJoin, moleculeStepExcludeJoin, mr.join, whereClause)
-		if err := db.QueryRowContext(ctx, countQuery, cutoff).Scan(&result.Reaped); err != nil {
+		if err := db.QueryRowContext(ctx, countQuery, cutoff, cutoff).Scan(&result.Reaped); err != nil {
 			return nil, fmt.Errorf("dry-run count: %w", err)
 		}
 		openQuery := "SELECT COUNT(*) FROM wisps WHERE status IN ('open', 'hooked', 'in_progress')"
@@ -557,7 +566,7 @@ func Reap(db *sql.DB, dbName string, maxAge time.Duration, dryRun bool) (*ReapRe
 		"SELECT w.id FROM wisps w %s %s %s WHERE %s LIMIT %d",
 		parentJoin, moleculeStepExcludeJoin, mr.join, whereClause, DefaultBatchSize)
 
-	totalReaped, err := closeWispsInBatches(ctx, conn, idQuery, []interface{}{cutoff}, "stale wisps")
+	totalReaped, err := closeWispsInBatches(ctx, conn, idQuery, []interface{}{cutoff, cutoff}, "stale wisps")
 	if err != nil {
 		return nil, err
 	}

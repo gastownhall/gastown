@@ -456,6 +456,81 @@ func TestReapExcludesHookedWisps(t *testing.T) {
 	}
 }
 
+// TestReapExcludesRecentlyActiveOldWisps pins the hq-nk8s last-activity floor:
+// a wisp created long ago but updated recently is live work (the xw9v shape —
+// ancient created_at, fresh updated_at) and must NOT become a stale-wisp reap
+// candidate on created_at age alone. Quiet old wisps remain candidates. The
+// closed-molecule-step path is parent-status driven and age-independent, so
+// the floor must not leak into it.
+func TestReapExcludesRecentlyActiveOldWisps(t *testing.T) {
+	now := time.Now().UTC()
+	state := &fakeReaperState{
+		wisps: map[string]*fakeWisp{
+			// xw9v shape: created 48h ago, updated 1h ago, open, no parent.
+			"xw9v-open": {id: "xw9v-open", status: "open", issueType: "task", createdAt: now.Add(-48 * time.Hour), updatedAt: now.Add(-1 * time.Hour)},
+			// Quiet old wisp: created AND last touched 48h ago — still a candidate.
+			"quiet-old-open": {id: "quiet-old-open", status: "open", issueType: "task", createdAt: now.Add(-48 * time.Hour), updatedAt: now.Add(-48 * time.Hour)},
+			// xw9v shape with a closed-molecule parent: the mol-step path is
+			// age-independent, so it stays a mol-step candidate (floor does not leak).
+			"xw9v-mol-step": {id: "xw9v-mol-step", status: "in_progress", issueType: "task", createdAt: now.Add(-48 * time.Hour), updatedAt: now.Add(-1 * time.Hour)},
+			"mol-closed":    {id: "mol-closed", status: "closed", issueType: "molecule", createdAt: now.Add(-72 * time.Hour)},
+		},
+		deps: []fakeDep{
+			{issueID: "xw9v-mol-step", dependsOnID: "mol-closed", depType: "parent-child"},
+		},
+		ops: map[int][]string{},
+	}
+	db := openFakeReaperDB(t, state)
+	t.Cleanup(func() { _ = db.Close() })
+
+	maxAge := 24 * time.Hour
+	scan, err := Scan(db, "testdb", maxAge, 7*24*time.Hour, 7*24*time.Hour, 30*24*time.Hour)
+	if err != nil {
+		t.Fatalf("Scan: %v", err)
+	}
+	if scan.ReapCandidates != 1 {
+		t.Fatalf("Scan ReapCandidates = %d, want 1 (only quiet-old-open; xw9v-open excluded by the activity floor)", scan.ReapCandidates)
+	}
+	if scan.MoleculeStepCandidates != 1 {
+		t.Fatalf("Scan MoleculeStepCandidates = %d, want 1 (mol-step path ignores the activity floor)", scan.MoleculeStepCandidates)
+	}
+	if scan.OpenWisps != 3 {
+		t.Fatalf("Scan OpenWisps = %d, want 3", scan.OpenWisps)
+	}
+
+	dryRun, err := Reap(db, "testdb", maxAge, true)
+	if err != nil {
+		t.Fatalf("dry-run Reap: %v", err)
+	}
+	if dryRun.Reaped != 1 {
+		t.Fatalf("dry-run Reaped = %d, want 1", dryRun.Reaped)
+	}
+	if dryRun.MoleculeStepsClosed != 1 {
+		t.Fatalf("dry-run MoleculeStepsClosed = %d, want 1", dryRun.MoleculeStepsClosed)
+	}
+
+	realRun, err := Reap(db, "testdb", maxAge, false)
+	if err != nil {
+		t.Fatalf("real Reap: %v", err)
+	}
+	if realRun.Reaped != 1 {
+		t.Fatalf("real Reaped = %d, want 1", realRun.Reaped)
+	}
+	if realRun.MoleculeStepsClosed != 1 {
+		t.Fatalf("real MoleculeStepsClosed = %d, want 1", realRun.MoleculeStepsClosed)
+	}
+
+	if got := state.status("xw9v-open"); got != "open" {
+		t.Fatalf("xw9v-open status = %q, want open (recently active — must not be reaped by age alone)", got)
+	}
+	if got := state.status("quiet-old-open"); got != "closed" {
+		t.Fatalf("quiet-old-open status = %q, want closed (old and quiet)", got)
+	}
+	if got := state.status("xw9v-mol-step"); got != "closed" {
+		t.Fatalf("xw9v-mol-step status = %q, want closed (mol-step path closes parent-closed steps regardless of activity)", got)
+	}
+}
+
 // TestReaperExcludesMrLabeledWisps guards the ga-g2o fix: the reaper must never
 // close or purge wisps labeled gt:merge-request. MR wisps are the durable record
 // of an open merge request; ga-wisp-32g (live queue entry) and ga-wisp-0e1
@@ -782,6 +857,16 @@ type fakeWisp struct {
 	status    string
 	issueType string
 	createdAt time.Time
+	updatedAt time.Time // zero = never updated; lastActivity() falls back to createdAt
+}
+
+// lastActivity mirrors the reaper's COALESCE(updated_at, created_at)
+// last-activity floor (hq-nk8s): the wisp's most recent activity timestamp.
+func (w *fakeWisp) lastActivity() time.Time {
+	if !w.updatedAt.IsZero() {
+		return w.updatedAt
+	}
+	return w.createdAt
 }
 
 type fakeDep struct {
@@ -940,6 +1025,11 @@ func (s *fakeReaperState) staleCandidatesLocked(cutoff time.Time, excludeMolecul
 	var ids []string
 	for id, w := range s.wisps {
 		if !isReapableWispStatus(w.status) || w.issueType == "agent" || !w.createdAt.Before(cutoff) {
+			continue
+		}
+		// Last-activity floor (hq-nk8s): candidates must also be quiet for the
+		// whole max_age window — recently updated wisps are live work (xw9v shape).
+		if !w.lastActivity().Before(cutoff) {
 			continue
 		}
 		if s.hasOpenParentLocked(id) {
@@ -1197,6 +1287,8 @@ func validateStaleWispQuery(query string, mrProtection bool) error {
 		"w.issue_type != 'agent'",
 		"w.status IN ('open', 'in_progress')",
 		"w.created_at < ?",
+		// Last-activity floor (hq-nk8s): recently updated wisps are live work.
+		"COALESCE(w.updated_at, w.created_at) < ?",
 		"open_parent.issue_id IS NULL",
 		"closed_molecule_step.issue_id IS NULL",
 	}
