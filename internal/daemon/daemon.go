@@ -1522,6 +1522,12 @@ func (d *Daemon) deaconGracePeriod() time.Duration {
 // - Always read heartbeat first
 // - Grace period only applies if heartbeat is from BEFORE we started Deacon
 // - If heartbeat is from AFTER start but stale, Deacon is stuck
+//
+// hq-ccc liveness gate: none of the kill paths fire while the Deacon's pane
+// frontend process is alive and the relevant age is within its bound (see
+// deaconKillDeferred). Killing a live session abandons its server-side
+// session as an orphan — the hq-ccc ghost-race factory — so a slow (not
+// stuck) Deacon is now tolerated up to a hard cap instead of being killed.
 func (d *Daemon) checkDeaconHeartbeat() {
 	// Respect crash-loop guard: if the restart tracker says Deacon is in a
 	// crash loop, do not kill the session — the guard is deliberately holding
@@ -1551,6 +1557,11 @@ func (d *Daemon) checkDeaconHeartbeat() {
 			// Stuck-agent-dog: kill and restart
 			d.logger.Printf("STUCK DEACON: started %s ago but hasn't written heartbeat (session: %s)",
 				timeSinceStart.Round(time.Minute), sessionName)
+			// hq-ccc liveness gate: a live frontend means the first heartbeat may
+			// simply be slow (GPU latency); defer while within 3x the grace period.
+			if d.deaconKillDeferred(sessionName, timeSinceStart, 3*d.deaconGracePeriod(), "time since start", "3x grace period") {
+				return
+			}
 			d.restartStuckDeacon(sessionName, fmt.Sprintf("no heartbeat after %s", timeSinceStart.Round(time.Minute)))
 			return
 		}
@@ -1567,6 +1578,11 @@ func (d *Daemon) checkDeaconHeartbeat() {
 			// Stuck-agent-dog: kill and restart
 			d.logger.Printf("STUCK DEACON: started %s ago but heartbeat still pre-restart (session: %s)",
 				timeSinceStart.Round(time.Minute), sessionName)
+			// hq-ccc liveness gate: same bound as the no-heartbeat path — the
+			// restarted Deacon may just be slow to its first heartbeat write.
+			if d.deaconKillDeferred(sessionName, timeSinceStart, 3*d.deaconGracePeriod(), "time since start", "3x grace period") {
+				return
+			}
 			d.restartStuckDeacon(sessionName, fmt.Sprintf("heartbeat pre-restart after %s", timeSinceStart.Round(time.Minute)))
 			return
 		}
@@ -1610,6 +1626,13 @@ func (d *Daemon) checkDeaconHeartbeat() {
 	if hb.IsVeryStale() {
 		// Stuck-agent-dog: kill and restart
 		d.logger.Printf("STUCK DEACON: heartbeat stale for %s, session %s needs restart", age.Round(time.Minute), sessionName)
+		// hq-ccc liveness gate: defer while heartbeat age is within 3x the
+		// very-stale threshold. A mid-turn Deacon under GPU latency, or one in
+		// a long await-signal backoff, legitimately ages past the threshold;
+		// killing it orphans the server-side session (hq-ccc ghost races).
+		if d.deaconKillDeferred(sessionName, age, 3*deacon.HeartbeatVeryStaleThreshold, "heartbeat age", "3x very-stale threshold") {
+			return
+		}
 		d.restartStuckDeacon(sessionName, fmt.Sprintf("heartbeat stale for %s", age.Round(time.Minute)))
 	} else {
 		// Stale but not very stale (5-20 min) - nudge to wake up (unless idle).
@@ -1633,6 +1656,53 @@ func (d *Daemon) checkDeaconHeartbeat() {
 			d.logger.Printf("Error nudging stuck Deacon: %v", err)
 		}
 	}
+}
+
+// deaconFrontendAlive reports whether the pane frontend process of the named
+// tmux session is alive. The pane frontend is the agent's client process;
+// when it is alive the session may be mid-turn — GPU-latency turns and
+// multi-minute wake cadences legitimately outlive the heartbeat thresholds —
+// and killing the session at that point abandons its server-side session as
+// an orphan, which is the hq-ccc ghost-race factory (every pane kill/respawn
+// deterministically manufactures one orphan within seconds).
+func (d *Daemon) deaconFrontendAlive(sessionName string) bool {
+	if d.tmux == nil {
+		return false
+	}
+	pidStr, err := d.tmux.GetPanePID(sessionName)
+	if err != nil {
+		return false
+	}
+	pid, err := strconv.Atoi(strings.TrimSpace(pidStr))
+	if err != nil || pid <= 0 {
+		return false
+	}
+	p, err := os.FindProcess(pid)
+	if err != nil {
+		return false
+	}
+	return isProcessAlive(p)
+}
+
+// deaconKillDeferred implements the hq-ccc liveness gate for stuck-Deacon
+// restarts. When the pane frontend is alive the kill is deferred: the agent
+// may simply be mid-turn, and killing a live session orphans its server-side
+// session (recurring ghost races, hq-ccc/hq-53e). The deferral is bounded —
+// once elapsed exceeds limit the kill proceeds even with a live frontend, so
+// a genuinely hung agent is still recovered and the watchdog remains a
+// safety net, just a slower one.
+func (d *Daemon) deaconKillDeferred(sessionName string, elapsed, limit time.Duration, elapsedDesc, limitDesc string) bool {
+	if !d.deaconFrontendAlive(sessionName) {
+		return false
+	}
+	if elapsed > limit {
+		d.logger.Printf("Stuck-agent-dog: liveness gate overridden — pane frontend alive but %s %s exceeds %s; proceeding with kill",
+			elapsedDesc, elapsed.Round(time.Minute), limitDesc)
+		return false
+	}
+	d.logger.Printf("Stuck-agent-dog: liveness gate — pane frontend alive, %s %s within %s; deferring kill to avoid orphaning the server-side session (hq-ccc)",
+		elapsedDesc, elapsed.Round(time.Minute), limitDesc)
+	return true
 }
 
 // restartStuckDeacon kills a stuck Deacon session and respawns it.
