@@ -51,3 +51,13 @@ func TestProjectMCPServerDialog(t *testing.T) {
 		t.Fatalf("containsBlockingStartupDialog() = %q, %v", blocker, ok)
 	}
 }
+
+func TestProjectMCPServerListDialog(t *testing.T) {
+	list := "  3 new MCP servers found in this project\n  Select any you wish to enable.\n  ❯ [✔] example-server\n    [✔] GitHub\n       Enable selected\n Space to select · Esc to reject all"
+	if !containsProjectMCPServerListDialog(list) || !containsProjectMCPServerDialog(list) {
+		t.Fatal("multi-server MCP dialog not recognised")
+	}
+	if blocker, ok := containsBlockingStartupDialog(list); !ok || blocker != "project MCP server prompt" {
+		t.Fatalf("containsBlockingStartupDialog() = %q, %v", blocker, ok)
+	}
+}

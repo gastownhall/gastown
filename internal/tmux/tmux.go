@@ -1985,6 +1985,13 @@ func (t *Tmux) AcceptProjectMCPServerDialog(session string) error {
 			time.Sleep(constants.DialogPollInterval)
 			continue
 		}
+		if containsProjectMCPServerListDialog(content) {
+			if _, err := t.run("send-keys", "-t", session, "Escape"); err != nil {
+				return err
+			}
+			time.Sleep(500 * time.Millisecond)
+			return nil
+		}
 		if containsProjectMCPServerDialog(content) {
 			if projectMCPServerDialogDeclinePreselected(content) {
 				if _, err := t.run("send-keys", "-t", session, "Enter"); err != nil {
@@ -2003,7 +2010,15 @@ func (t *Tmux) AcceptProjectMCPServerDialog(session string) error {
 }
 
 func containsProjectMCPServerDialog(content string) bool {
-	return strings.Contains(content, "New MCP server found in this project")
+	return strings.Contains(content, "New MCP server found in this project") ||
+		containsProjectMCPServerListDialog(content)
+}
+
+// containsProjectMCPServerListDialog matches the multi-server variant, whose
+// checkboxes start ticked; Escape rejects them all.
+func containsProjectMCPServerListDialog(content string) bool {
+	return strings.Contains(content, "new MCP servers found in this project") &&
+		strings.Contains(content, "Esc to reject all")
 }
 
 func projectMCPServerDialogDeclinePreselected(content string) bool {
@@ -2144,6 +2159,7 @@ func lastStartupBlockerLine(content string) int {
 		"Do you trust the contents of this directory?",
 		"Bypass Permissions mode",
 		"New MCP server found in this project",
+		"new MCP servers found in this project",
 	}
 	last := -1
 	for i, line := range strings.Split(content, "\n") {
