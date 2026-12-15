@@ -17,6 +17,7 @@ import (
 	"github.com/steveyegge/gastown/internal/constants"
 	"github.com/steveyegge/gastown/internal/deacon"
 	"github.com/steveyegge/gastown/internal/nudge"
+	"github.com/steveyegge/gastown/internal/polecat"
 	"github.com/steveyegge/gastown/internal/runtime"
 	"github.com/steveyegge/gastown/internal/session"
 	"github.com/steveyegge/gastown/internal/style"
@@ -130,8 +131,11 @@ It tracks consecutive failures and determines when force-kill is warranted.
 
 The detection protocol:
 1. Send HEALTH_CHECK nudge to the agent
-2. Wait for agent to update their bead (configurable timeout, default 30s)
-3. If no activity update, increment failure counter
+2. Wait for a response signal (configurable timeout, default 30s):
+   - the agent updates their bead, or
+   - the agent's heartbeat store advances ('gt heartbeat' / 'gt deacon heartbeat'), or
+   - the agent's tmux session shows new activity
+3. If no response signal, increment failure counter
 4. After N consecutive failures (default 3), recommend force-kill
 
 Exit codes:
@@ -924,6 +928,14 @@ func runDeaconHealthCheck(cmd *cobra.Command, args []string) error {
 		baselineTime = time.Now()
 	}
 
+	// Capture the agent's heartbeat-store timestamp (hq-cqya). Heartbeat writes
+	// never advance the agent bead's updated_at on their own, so an agent that
+	// proves responsiveness by refreshing its heartbeat ('gt heartbeat' /
+	// 'gt deacon heartbeat') would otherwise look unresponsive and accumulate
+	// failures toward a force-kill. Only agents that actually have a heartbeat
+	// store contribute this signal.
+	baselineHeartbeat, haveHeartbeatStore := getAgentHeartbeatTime(townRoot, beadID, sessionName)
+
 	// Also capture baseline tmux session activity time.
 	// This is the secondary response signal: if the session shows new output
 	// after our nudge, the agent is alive and processing — even if it hasn't
@@ -954,6 +966,19 @@ func runDeaconHealthCheck(cmd *cobra.Command, args []string) error {
 			if err == nil && newTime.After(baselineTime) {
 				responded = true
 				goto Done
+			}
+
+			// Heartbeat signal: the agent's heartbeat store advanced after the
+			// nudge (hq-cqya). Heartbeat writes do not advance the bead's
+			// updated_at, so this is the only response signal for agents that
+			// prove liveness by refreshing their heartbeat instead of writing
+			// to their bead.
+			if haveHeartbeatStore {
+				newHeartbeat, ok := getAgentHeartbeatTime(townRoot, beadID, sessionName)
+				if ok && newHeartbeat.After(baselineHeartbeat) {
+					responded = true
+					goto Done
+				}
 			}
 
 			// Secondary signal: tmux session activity (prose/command response)
@@ -1194,6 +1219,40 @@ func getAgentBeadUpdateTime(townRoot, beadID string) (time.Time, error) {
 	}
 
 	return time.Parse(time.RFC3339, issues[0].UpdatedAt)
+}
+
+// getAgentHeartbeatTime returns the latest liveness timestamp from the agent's
+// heartbeat store — the signal that heartbeat writes actually advance. Returns
+// a zero time and false when the agent has no heartbeat store yet, so callers
+// can fall back to their other liveness signals.
+//
+// The Deacon's authoritative store is deacon/heartbeat.json (written by
+// 'gt deacon heartbeat' and by 'gt heartbeat' when GT_ROLE=deacon); a
+// malformed or legacy file falls back to the file mtime, mirroring the
+// stuck-agent-dog plugin. Every other agent uses the session heartbeat store
+// written by 'gt heartbeat' (.runtime/heartbeats/<session>.json).
+//
+// This exists because heartbeat writes do not advance the agent bead's
+// updated_at on their own: treating a bead update as the only response signal
+// produced false "unresponsive" verdicts — and force-kill restarts — against
+// healthy agents that prove liveness through their heartbeat store (hq-cqya).
+func getAgentHeartbeatTime(townRoot, beadID, sessionName string) (time.Time, bool) {
+	if beadID == beads.DeaconBeadIDTown() {
+		if hb := deacon.ReadHeartbeat(townRoot); hb != nil && !hb.Timestamp.IsZero() {
+			return hb.Timestamp, true
+		}
+		// Malformed or unreadable JSON: the file mtime is still a valid
+		// liveness signal (stuck-agent-dog applies the same fallback).
+		if fi, err := os.Stat(deacon.HeartbeatFile(townRoot)); err == nil {
+			return fi.ModTime(), true
+		}
+		return time.Time{}, false
+	}
+
+	if hb := polecat.ReadSessionHeartbeat(townRoot, sessionName); hb != nil && !hb.Timestamp.IsZero() {
+		return hb.Timestamp, true
+	}
+	return time.Time{}, false
 }
 
 // sendMail sends a mail message using gt mail send.
