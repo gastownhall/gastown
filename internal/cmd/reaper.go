@@ -369,27 +369,36 @@ Returns counts of purged rows. Use --dry-run to preview.`,
 		if reaperJSON {
 			fmt.Println(reaper.FormatJSON(results))
 		} else {
-			var totalWisps, totalMail int
+			var totalWisps, totalMail, totalDanglingDeps int
 			for _, r := range results {
 				prefix := ""
 				if r.DryRun {
 					prefix = "[DRY RUN] would "
 				}
-				fmt.Printf("%s: %spurged %d wisps, %d mail\n",
+				fmt.Printf("%s: %spurged %d wisps, %d mail",
 					r.Database, prefix, r.WispsPurged, r.MailPurged)
+				if r.DanglingDepsPurged > 0 {
+					fmt.Printf(", %d dangling deps", r.DanglingDepsPurged)
+				}
+				fmt.Println()
 				for _, a := range r.Anomalies {
 					fmt.Printf("  %s %s\n", style.Warning.Render("ANOMALY:"), a.Message)
 				}
 				totalWisps += r.WispsPurged
 				totalMail += r.MailPurged
+				totalDanglingDeps += r.DanglingDepsPurged
 			}
 			if len(results) > 1 {
 				prefix := ""
 				if reaperDryRun {
 					prefix = "[DRY RUN] "
 				}
-				fmt.Printf("\n%sPurge summary (%d databases): purged %d wisps, %d mail\n",
+				fmt.Printf("\n%sPurge summary (%d databases): purged %d wisps, %d mail",
 					prefix, len(results), totalWisps, totalMail)
+				if totalDanglingDeps > 0 {
+					fmt.Printf(", %d dangling deps", totalDanglingDeps)
+				}
+				fmt.Println()
 			}
 		}
 		return nil
@@ -505,7 +514,7 @@ Normally the daemon dispatches a Dog to execute the mol-dog-reaper formula.`,
 			return fmt.Errorf("invalid --stale-age: %w", err)
 		}
 
-		var totalReaped, totalMoleculeSteps, totalPurged, totalMailPurged, totalClosed, totalOpen int
+		var totalReaped, totalMoleculeSteps, totalPurged, totalMailPurged, totalDanglingDeps, totalClosed, totalOpen int
 
 		for i, dbName := range databases {
 			if err := waitBeforeReaperDatabase(i); err != nil {
@@ -560,6 +569,7 @@ Normally the daemon dispatches a Dog to execute the mol-dog-reaper formula.`,
 			} else {
 				totalPurged += purgeResult.WispsPurged
 				totalMailPurged += purgeResult.MailPurged
+				totalDanglingDeps += purgeResult.DanglingDepsPurged
 			}
 
 			// Auto-close
@@ -589,7 +599,11 @@ Normally the daemon dispatches a Dog to execute the mol-dog-reaper formula.`,
 			fmt.Printf(" (+%d closed-molecule steps)", totalMoleculeSteps)
 		}
 		fmt.Println()
-		fmt.Printf("  Purged:    %d wisps, %d mail\n", totalPurged, totalMailPurged)
+		fmt.Printf("  Purged:    %d wisps, %d mail", totalPurged, totalMailPurged)
+		if totalDanglingDeps > 0 {
+			fmt.Printf(", %d dangling deps", totalDanglingDeps)
+		}
+		fmt.Println()
 		fmt.Printf("  Closed:    %d stale issues\n", totalClosed)
 		fmt.Printf("  Open:      %d wisps remain\n", totalOpen)
 

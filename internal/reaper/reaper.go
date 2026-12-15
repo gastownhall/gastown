@@ -121,11 +121,12 @@ type ReapResult struct {
 
 // PurgeResult holds the results of a purge operation.
 type PurgeResult struct {
-	Database    string    `json:"database"`
-	WispsPurged int       `json:"wisps_purged"`
-	MailPurged  int       `json:"mail_purged"`
-	DryRun      bool      `json:"dry_run,omitempty"`
-	Anomalies   []Anomaly `json:"anomalies,omitempty"`
+	Database           string    `json:"database"`
+	WispsPurged        int       `json:"wisps_purged"`
+	MailPurged         int       `json:"mail_purged"`
+	DanglingDepsPurged int       `json:"dangling_deps_purged"`
+	DryRun             bool      `json:"dry_run,omitempty"`
+	Anomalies          []Anomaly `json:"anomalies,omitempty"`
 }
 
 // ClosedEntry records an individual issue closure with details for logging.
@@ -660,6 +661,20 @@ func Purge(db *sql.DB, dbName string, purgeAge, mailDeleteAge time.Duration, dry
 	}
 	result.MailPurged = mailPurged
 
+	// Clean up dangling wisp_dependencies rows (ga-vib): dependency rows whose
+	// target — parent wisp, parent issue, or the child wisp itself — no longer
+	// exists. The purge paths above reverse-delete typed dependency rows for
+	// every wisp/mail they purge, but wisps removed through other paths (bd mol
+	// wisp gc, gt doctor --fix, historical purges that predate the typed
+	// reverse-delete) leave their dependency rows behind forever, and Scan
+	// reports them as dangling_parent_ref anomalies. This step reclaims them on
+	// every purge cycle so the backlog drains and cannot accumulate.
+	depsPurged, err := purgeDanglingWispDeps(db, dbName, dryRun)
+	if err != nil {
+		return result, fmt.Errorf("purge dangling wisp deps: %w", err)
+	}
+	result.DanglingDepsPurged = depsPurged
+
 	return result, nil
 }
 
@@ -799,6 +814,137 @@ func purgeOldMail(db *sql.DB, dbName string, mailDeleteAge time.Duration, dryRun
 		commitMsg := fmt.Sprintf("reaper: purge %d old mail from %s", totalDeleted, dbName)
 		if _, err := db.ExecContext(ctx, fmt.Sprintf("CALL DOLT_COMMIT('--allow-empty', '-Am', '%s')", commitMsg)); err != nil { //nolint:gosec // G201: commitMsg from safe values
 			// Non-fatal.
+		}
+	}
+
+	return totalDeleted, nil
+}
+
+// danglingWispDepJoins resolves a wisp_dependencies row's child and typed
+// parent targets for the dangling-reference anti-pattern queries below.
+const danglingWispDepJoins = `
+	LEFT JOIN wisps cw ON cw.id = wd.issue_id
+	LEFT JOIN wisps pw ON pw.id = wd.depends_on_wisp_id
+	LEFT JOIN issues pi ON pi.id = wd.depends_on_issue_id`
+
+// danglingWispDepWhere marks rows whose dependency target no longer exists:
+//
+//   - child wisp gone (cw.id IS NULL): the row is unreachable — every read
+//     path keys on issue_id, and bd doctor validates child ∈ wisps.
+//   - typed wisp parent gone: depends_on_wisp_id set but no such wisp.
+//   - typed issue parent gone: depends_on_issue_id set but no such issue.
+//
+// Rows whose only target is external (depends_on_external) are never dangling:
+// external ids legitimately have no local row, and both typed columns are NULL
+// for them. The IS NOT NULL guards keep the join-miss semantics from matching
+// external-only rows.
+const danglingWispDepWhere = `cw.id IS NULL
+	OR (wd.depends_on_wisp_id IS NOT NULL AND pw.id IS NULL)
+	OR (wd.depends_on_issue_id IS NOT NULL AND pi.id IS NULL)`
+
+// purgeDanglingWispDeps deletes wisp_dependencies rows whose dependency target
+// no longer exists (ga-vib). These accumulate whenever a wisp is removed
+// outside the reaper's purge paths (bd mol wisp gc — ga-g2o, gt doctor --fix,
+// or purges that ran before the typed reverse-delete existed) and show up in
+// Scan as dangling_parent_ref anomalies. Deletes are batched by primary key;
+// external-only dependency rows are never touched.
+func purgeDanglingWispDeps(db *sql.DB, dbName string, dryRun bool) (int, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+
+	countQuery := fmt.Sprintf(
+		"SELECT COUNT(*) FROM wisp_dependencies wd%s WHERE %s", danglingWispDepJoins, danglingWispDepWhere)
+	var count int
+	if err := db.QueryRowContext(ctx, countQuery).Scan(&count); err != nil {
+		if isTableNotFound(err) {
+			return 0, nil // wisp_dependencies or issues not on this server
+		}
+		return 0, fmt.Errorf("count dangling wisp deps: %w", err)
+	}
+	if count == 0 {
+		return 0, nil
+	}
+	if dryRun {
+		return count, nil
+	}
+
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		return 0, fmt.Errorf("pin connection: %w", err)
+	}
+	defer conn.Close()
+
+	if _, err := conn.ExecContext(ctx, "SET @@autocommit = 0"); err != nil {
+		return 0, fmt.Errorf("disable autocommit: %w", err)
+	}
+	sqlCommitted := false
+	defer func() {
+		if !sqlCommitted {
+			_, _ = conn.ExecContext(context.Background(), "ROLLBACK")
+		}
+		_, _ = conn.ExecContext(context.Background(), "SET @@autocommit = 1")
+	}()
+
+	// Batch delete by primary key. The ID query re-evaluates the dangling
+	// condition each batch, so concurrently created rows are picked up and the
+	// loop terminates when no dangling rows remain.
+	idQuery := fmt.Sprintf(
+		"SELECT wd.id FROM wisp_dependencies wd%s WHERE %s LIMIT %d",
+		danglingWispDepJoins, danglingWispDepWhere, DefaultBatchSize)
+
+	totalDeleted := 0
+	for {
+		rows, err := conn.QueryContext(ctx, idQuery)
+		if err != nil {
+			return totalDeleted, fmt.Errorf("select dangling wisp dep batch: %w", err)
+		}
+
+		var ids []string
+		for rows.Next() {
+			var id string
+			if err := rows.Scan(&id); err != nil {
+				rows.Close()
+				return totalDeleted, fmt.Errorf("scan dangling wisp dep id: %w", err)
+			}
+			ids = append(ids, id)
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return totalDeleted, fmt.Errorf("read dangling wisp dep ids: %w", err)
+		}
+		rows.Close()
+
+		if len(ids) == 0 {
+			break
+		}
+
+		placeholders := make([]string, len(ids))
+		args := make([]interface{}, len(ids))
+		for i, id := range ids {
+			placeholders[i] = "?"
+			args[i] = id
+		}
+		deleteQuery := fmt.Sprintf(
+			"DELETE FROM wisp_dependencies WHERE id IN (%s)", strings.Join(placeholders, ","))
+		sqlResult, err := conn.ExecContext(ctx, deleteQuery, args...)
+		if err != nil {
+			return totalDeleted, fmt.Errorf("delete dangling wisp dep batch: %w", err)
+		}
+		affected, _ := sqlResult.RowsAffected()
+		totalDeleted += int(affected)
+	}
+
+	// Flush the SQL transaction to the Dolt working set before DOLT_COMMIT.
+	if _, err := conn.ExecContext(ctx, "COMMIT"); err != nil {
+		return totalDeleted, fmt.Errorf("sql commit: %w", err)
+	}
+	sqlCommitted = true
+	commitMsg := fmt.Sprintf("reaper: purge %d dangling wisp_dependencies rows from %s", totalDeleted, dbName)
+	if _, err := conn.ExecContext(ctx, fmt.Sprintf("CALL DOLT_COMMIT('--allow-empty', '-Am', '%s')", commitMsg)); err != nil { //nolint:gosec // G201: commitMsg from safe values
+		// "nothing to commit" is expected when the wisp_* tables are dolt_ignore'd:
+		// the deletes landed in the working set with no versioned diff.
+		if !isNothingToCommit(err) {
+			return totalDeleted, fmt.Errorf("dolt commit: %w", err)
 		}
 	}
 

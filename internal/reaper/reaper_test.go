@@ -654,6 +654,116 @@ func TestClosedMoleculeStepReapBehavior(t *testing.T) {
 	}
 }
 
+// TestPurgeDanglingWispDeps guards the ga-vib fix: Purge must reclaim
+// wisp_dependencies rows whose dependency target no longer exists — a purged
+// parent wisp, a purged parent issue, or the child wisp itself — while
+// preserving rows with live targets and external-only rows. Dangling rows
+// accumulate whenever wisps are removed outside the reaper's purge paths
+// (bd mol wisp gc — ga-g2o, gt doctor --fix, pre-typed-column purges) and
+// surface as dangling_parent_ref scan anomalies.
+func TestPurgeDanglingWispDeps(t *testing.T) {
+	now := time.Now().UTC()
+	state := &fakeReaperState{
+		wisps: map[string]*fakeWisp{
+			"live-wisp":  {id: "live-wisp", status: "open", issueType: "task", createdAt: now},
+			"live-child": {id: "live-child", status: "open", issueType: "task", createdAt: now},
+			"ext-child":  {id: "ext-child", status: "open", issueType: "task", createdAt: now},
+		},
+		issues: map[string]bool{"live-issue": true},
+		deps: []fakeDep{
+			// Dangling: parent wisp gone (removed outside the reaper).
+			{id: "dep-dangling-parent", issueID: "live-child", dependsOnID: "gone-wisp", depType: "parent-child"},
+			// Dangling: child wisp gone.
+			{id: "dep-dangling-child", issueID: "gone-child", dependsOnID: "live-wisp", depType: "blocks"},
+			// Dangling: parent issue gone.
+			{id: "dep-dangling-issue", issueID: "live-child", dependsOnIssueID: "gone-issue", depType: "blocks"},
+			// Healthy: wisp parent live.
+			{id: "dep-healthy-wisp", issueID: "live-child", dependsOnID: "live-wisp", depType: "parent-child"},
+			// Healthy: issue parent live.
+			{id: "dep-healthy-issue", issueID: "live-child", dependsOnIssueID: "live-issue", depType: "blocks"},
+			// External-only target: never dangling.
+			{id: "dep-external", issueID: "ext-child", dependsOnExternal: "external:ga:ga-vib", depType: "blocks"},
+		},
+		ops: map[int][]string{},
+	}
+	db := openFakeReaperDB(t, state)
+	t.Cleanup(func() { _ = db.Close() })
+
+	// Dry run: counts all three dangling rows, deletes nothing.
+	dry, err := Purge(db, "testdb", 7*24*time.Hour, 7*24*time.Hour, true)
+	if err != nil {
+		t.Fatalf("dry-run Purge: %v", err)
+	}
+	if dry.DanglingDepsPurged != 3 {
+		t.Fatalf("dry-run DanglingDepsPurged = %d, want 3", dry.DanglingDepsPurged)
+	}
+	if len(state.deps) != 6 {
+		t.Fatalf("dry-run mutated deps: %d remain, want 6", len(state.deps))
+	}
+
+	// Real run: deletes exactly the three dangling rows.
+	real, err := Purge(db, "testdb", 7*24*time.Hour, 7*24*time.Hour, false)
+	if err != nil {
+		t.Fatalf("Purge: %v", err)
+	}
+	if real.DanglingDepsPurged != 3 {
+		t.Fatalf("DanglingDepsPurged = %d, want 3", real.DanglingDepsPurged)
+	}
+	if len(state.deps) != 3 {
+		t.Fatalf("deps after purge = %d, want 3: %+v", len(state.deps), state.deps)
+	}
+	remaining := make(map[string]bool, len(state.deps))
+	for _, dep := range state.deps {
+		remaining[state.depIDLocked(dep)] = true
+	}
+	for _, want := range []string{"dep-healthy-wisp", "dep-healthy-issue", "dep-external"} {
+		if !remaining[want] {
+			t.Fatalf("live/external dep %q was deleted; only dangling rows may be purged", want)
+		}
+	}
+
+	// Idempotent: a second pass finds nothing to clean.
+	again, err := Purge(db, "testdb", 7*24*time.Hour, 7*24*time.Hour, false)
+	if err != nil {
+		t.Fatalf("second Purge: %v", err)
+	}
+	if again.DanglingDepsPurged != 0 {
+		t.Fatalf("second-pass DanglingDepsPurged = %d, want 0", again.DanglingDepsPurged)
+	}
+}
+
+// TestPurgeCleansDanglingWispDeps is a source-level guard: Purge() must invoke
+// the dangling-dependency cleanup step, and the cleanup must key off the typed
+// dependency columns (the legacy depends_on_id column does not exist in the
+// current beads schema).
+func TestPurgeCleansDanglingWispDeps(t *testing.T) {
+	data, err := os.ReadFile("reaper.go")
+	if err != nil {
+		t.Fatalf("read reaper.go: %v", err)
+	}
+	source := string(data)
+
+	purgeBody := sourceBetween(t, source, "func Purge(", "func purgeClosedWisps(")
+	if !strings.Contains(purgeBody, "purgeDanglingWispDeps(") {
+		t.Fatal("Purge() must invoke purgeDanglingWispDeps to reclaim dangling wisp_dependencies rows (ga-vib)")
+	}
+
+	cleanupBody := sourceBetween(t, source, "const danglingWispDepJoins", "// AutoClose closes issues")
+	for _, want := range []string{
+		"pw.id = wd.depends_on_wisp_id",
+		"pi.id = wd.depends_on_issue_id",
+		"cw.id = wd.issue_id",
+		"cw.id IS NULL",
+		"wd.depends_on_wisp_id IS NOT NULL AND pw.id IS NULL",
+		"wd.depends_on_issue_id IS NOT NULL AND pi.id IS NULL",
+		"DELETE FROM wisp_dependencies WHERE id IN",
+	} {
+		if !strings.Contains(cleanupBody, want) {
+			t.Fatalf("purgeDanglingWispDeps missing %q", want)
+		}
+	}
+}
+
 var fakeReaperDriverID uint64
 
 func openFakeReaperDB(t *testing.T, state *fakeReaperState) *sql.DB {
@@ -675,8 +785,10 @@ type fakeWisp struct {
 }
 
 type fakeDep struct {
+	id                string
 	issueID           string
-	dependsOnID       string
+	dependsOnID       string // depends_on_wisp_id target
+	dependsOnIssueID  string // depends_on_issue_id target
 	dependsOnExternal string
 	depType           string
 }
@@ -684,10 +796,67 @@ type fakeDep struct {
 type fakeReaperState struct {
 	mu                sync.Mutex
 	wisps             map[string]*fakeWisp
+	issues            map[string]bool
 	deps              []fakeDep
 	nextConn          int
 	ops               map[int][]string
 	wispLabelsMissing bool // simulates a database without the wisp_labels table (ga-g2o degradation path)
+}
+
+// depID returns the fake primary key for a dep row, synthesizing one when the
+// test did not set it explicitly.
+func (s *fakeReaperState) depIDLocked(dep fakeDep) string {
+	if dep.id != "" {
+		return dep.id
+	}
+	return dep.issueID + "->" + dep.dependsOnID + dep.dependsOnIssueID + dep.dependsOnExternal + "(" + dep.depType + ")"
+}
+
+// isDanglingDepLocked reports whether a dep row's target no longer exists,
+// mirroring the reaper's danglingWispDepWhere predicate: the child wisp is
+// gone, or a typed wisp/issue parent target is gone. External-only rows are
+// never dangling.
+func (s *fakeReaperState) isDanglingDepLocked(dep fakeDep) bool {
+	if s.wisps[dep.issueID] == nil {
+		return true
+	}
+	if dep.dependsOnID != "" && s.wisps[dep.dependsOnID] == nil {
+		return true
+	}
+	if dep.dependsOnIssueID != "" && !s.issues[dep.dependsOnIssueID] {
+		return true
+	}
+	return false
+}
+
+func (s *fakeReaperState) danglingDepIDsLocked() []string {
+	var ids []string
+	for _, dep := range s.deps {
+		if s.isDanglingDepLocked(dep) {
+			ids = append(ids, s.depIDLocked(dep))
+		}
+	}
+	sort.Strings(ids)
+	return ids
+}
+
+// danglingParentChildCountLocked mirrors Scan's dangling_parent_ref anomaly
+// query: parent-child rows with a typed target that no longer exists,
+// external-only rows excluded.
+func (s *fakeReaperState) danglingParentChildCountLocked() int {
+	count := 0
+	for _, dep := range s.deps {
+		if dep.depType != "parent-child" || dep.dependsOnExternal != "" {
+			continue
+		}
+		if dep.dependsOnID == "" && dep.dependsOnIssueID == "" {
+			continue
+		}
+		if s.isDanglingDepLocked(dep) {
+			count++
+		}
+	}
+	return count
 }
 
 func (s *fakeReaperState) status(id string) string {
@@ -866,10 +1035,19 @@ func (c *fakeReaperConn) QueryContext(_ context.Context, query string, args []dr
 		return fakeCountRows(c.state.openCountLocked()), nil
 	case strings.Contains(normalized, "SELECT COUNT(*) FROM wisps w") && strings.Contains(normalized, "w.status = 'closed'"):
 		return fakeCountRows(0), nil
-	case strings.Contains(normalized, "SELECT COUNT(*) FROM issues"):
+	case strings.Contains(normalized, "SELECT COUNT(*) FROM issues") || strings.Contains(normalized, "gt:message"):
 		return fakeCountRows(0), nil
+	case strings.Contains(normalized, "SELECT COALESCE(w.wisp_type, 'unknown')"):
+		// Purge digest query: no closed-wisp purge candidates in fake state.
+		return &fakeReaperRows{cols: []string{"wtype", "cnt"}}, nil
+	case strings.Contains(normalized, "SELECT COUNT(*) FROM wisp_dependencies wd") && strings.Contains(normalized, "cw.id IS NULL"):
+		// purgeDanglingWispDeps count query (ga-vib).
+		return fakeCountRows(len(c.state.danglingDepIDsLocked())), nil
+	case strings.Contains(normalized, "SELECT wd.id FROM wisp_dependencies"):
+		// purgeDanglingWispDeps batch ID query (ga-vib).
+		return fakeIDRows(c.state.danglingDepIDsLocked()), nil
 	case strings.Contains(normalized, "SELECT COUNT(*) FROM wisp_dependencies wd"):
-		return fakeCountRows(0), nil
+		return fakeCountRows(c.state.danglingParentChildCountLocked()), nil
 	case strings.Contains(normalized, "SELECT w.id FROM wisps w") && strings.Contains(normalized, "created_at <"):
 		if err := validateStaleWispQuery(normalized, !c.state.wispLabelsMissing); err != nil {
 			return nil, err
@@ -901,6 +1079,24 @@ func (c *fakeReaperConn) ExecContext(_ context.Context, query string, args []dri
 				affected++
 			}
 		}
+		return fakeReaperResult(affected), nil
+	case strings.HasPrefix(normalized, "DELETE FROM wisp_dependencies WHERE id IN"):
+		// purgeDanglingWispDeps batch delete (ga-vib).
+		idSet := make(map[string]bool, len(args))
+		for _, arg := range args {
+			id, _ := arg.Value.(string)
+			idSet[id] = true
+		}
+		affected := int64(0)
+		kept := c.state.deps[:0]
+		for _, dep := range c.state.deps {
+			if idSet[c.state.depIDLocked(dep)] {
+				affected++
+				continue
+			}
+			kept = append(kept, dep)
+		}
+		c.state.deps = kept
 		return fakeReaperResult(affected), nil
 	case normalized == "SET @@autocommit = 0" || normalized == "SET @@autocommit = 1" || normalized == "ROLLBACK" || normalized == "COMMIT" || strings.HasPrefix(normalized, "CALL DOLT_COMMIT"):
 		return fakeReaperResult(0), nil
