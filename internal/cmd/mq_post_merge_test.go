@@ -35,6 +35,7 @@ func (m *fakeMQPostMergeManager) PostMergeMR(mr *refinery.MergeRequest) (*refine
 
 type fakeMQPostMergeGit struct {
 	verifyErr error
+	pr        *git.PullRequestInfo
 	openPR    bool
 	deleteErr error
 	remoteTip string
@@ -50,6 +51,13 @@ type fakeMQPostMergeGit struct {
 func (g *fakeMQPostMergeGit) VerifyPushedCommitReachableFromPushTarget(_, _, commit string) error {
 	g.verifiedCommits = append(g.verifiedCommits, commit)
 	return g.verifyErr
+}
+
+func (g *fakeMQPostMergeGit) LookupPullRequest(git.PullRequestRef) (*git.PullRequestInfo, error) {
+	if g.pr == nil {
+		return nil, git.ErrPullRequestNotFound
+	}
+	return g.pr, nil
 }
 
 func (g *fakeMQPostMergeGit) HasOpenPullRequest(git.PullRequestRef) bool {
