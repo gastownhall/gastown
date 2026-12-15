@@ -204,6 +204,14 @@ func runSchedulerStatus(cmd *cobra.Command, args []string) error {
 	} else {
 		fmt.Printf("  Capacity:  direct dispatch (scheduler.max_polecats=%d)\n", capacitySnapshot.Max)
 	}
+	// Degraded-census anomaly row (ga-d6v scope #2): missing agent beads mean
+	// some recovery counts come from unknown cleanup state, not verified
+	// workstate. JSON consumers read capacity.missing_agent_beads directly.
+	if len(capacitySnapshot.MissingAgentBeads) > 0 {
+		fmt.Printf("  %s Degraded census: %d polecat agent bead(s) missing from town DB (%s)\n",
+			style.Warning.Render("⚠"), len(capacitySnapshot.MissingAgentBeads),
+			strings.Join(capacitySnapshot.MissingAgentBeads, ", "))
+	}
 	if state.LastDispatchAt != "" {
 		fmt.Printf("  Last dispatch: %s (%d beads)\n", state.LastDispatchAt, state.LastDispatchCount)
 	}

@@ -75,6 +75,11 @@ const (
 	TypeSchedulerDispatchFailed  = "scheduler_dispatch_failed"  // Bead dispatch failed (requeued)
 	TypeSchedulerCloseRetry      = "scheduler_close_retry"      // Context close needed last-resort attempt
 	TypeSchedulerCapacityStarved = "scheduler_capacity_starved" // Ready beads blocked by capacity with no verifiable live occupancy (hq-gs3g)
+	// PolecatAgentBeadMissing flags a degraded capacity census: polecat dirs
+	// whose agent beads are absent from the town/hq DB even after the ID-route
+	// fallback; those polecats are counted recovery-blocked on unknown cleanup
+	// state (ga-d6v scope #2, ga-zbi residual).
+	TypePolecatAgentBeadMissing = "polecat_agent_bead_missing"
 )
 
 // EventsFile is the name of the raw events log.
@@ -382,5 +387,15 @@ func SchedulerCapacityStarvedPayload(readyCount, max, working, recoveryBlocked, 
 		"recovery_blocked": recoveryBlocked,
 		"pending_mr":       pendingMR,
 		"active_sessions":  activeSessions,
+	}
+}
+
+// PolecatAgentBeadMissingPayload reports the degraded-census anomaly: which
+// polecat agent beads are missing from the town/hq DB and how many polecats
+// are currently recovery-blocked (ga-d6v scope #2).
+func PolecatAgentBeadMissingPayload(missingAgentBeads []string, recoveryBlocked int) map[string]interface{} {
+	return map[string]interface{}{
+		"missing_agent_beads": missingAgentBeads,
+		"recovery_blocked":    recoveryBlocked,
 	}
 }

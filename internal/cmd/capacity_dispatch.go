@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -314,6 +315,14 @@ func dispatchScheduledWork(townRoot, actor string, batchOverride int, dryRun boo
 		reportCapacityStarvation(dispatchPlan, actor)
 	}
 
+	// Degraded-census anomaly (ga-d6v scope #2): polecat dirs whose agent
+	// beads are missing from the town/hq DB are counted recovery-blocked on
+	// unknown cleanup state. Surface it loudly instead of letting it sit as a
+	// silent phantom recovery count.
+	if len(dispatchPlan.Capacity.MissingAgentBeads) > 0 {
+		reportPolecatAgentBeadsMissing(dispatchPlan.Capacity, actor)
+	}
+
 	// Wire up the DispatchCycle
 	successfulRigs := make(map[string]bool)
 	// Track polecat names from dispatch results, keyed by context bead ID.
@@ -466,6 +475,20 @@ func reportCapacityStarvation(dispatchPlan *schedulerDispatchPlan, actor string)
 	if shouldFireCapacityStarvationEscalation(time.Now()) {
 		fireCapacityStarvationEscalation(snapshot, ids)
 	}
+}
+
+// reportPolecatAgentBeadsMissing surfaces the degraded-census anomaly
+// (ga-d6v scope #2, ga-zbi residual): polecat directories whose agent beads
+// are absent from the town/hq DB even after the ID-route fallback. Those
+// polecats are counted recovery-blocked on nil fields (cleanup-unknown);
+// console warning + feed event keep that from being a silent phantom state.
+// Best effort — telemetry failure never blocks the dispatch path.
+func reportPolecatAgentBeadsMissing(snapshot polecatCapacitySnapshot, actor string) {
+	fmt.Printf("%s Degraded capacity census: %d polecat agent bead(s) missing from town DB (%s) — counted recovery-blocked on unknown cleanup state; repair or re-lease the polecats, then re-check `gt scheduler status --json`\n",
+		style.Warning.Render("⚠"), len(snapshot.MissingAgentBeads), strings.Join(snapshot.MissingAgentBeads, ", "))
+
+	_ = events.LogFeed(events.TypePolecatAgentBeadMissing, actor,
+		events.PolecatAgentBeadMissingPayload(snapshot.MissingAgentBeads, snapshot.RecoveryBlocked))
 }
 
 // printDryRunPlan displays a dry-run dispatch plan.

@@ -26,7 +26,15 @@ var agentsResolveCmd = &cobra.Command{
 
 The resolver searches the current rig database and the town database across
 both durable issues and ephemeral wisps. It prefers the current rig's wisp
-record, then rig issue, town wisp, and town issue. Closed beads are ignored.`,
+record, then rig issue, town wisp, and town issue. Closed beads are ignored.
+
+Agent beads (gt:agent) live in the town/hq database BY DESIGN (see
+beads.ForAgentBead), even though their IDs carry the rig prefix. A --rig
+match found only in the town source is therefore the NORMAL, successful
+outcome — not an error (hq-1xbt regression: town-only agent beads such as
+ga-game-refinery / ga-game-witness must resolve with exit 0). The rig-database
+pass is kept as a legacy fallback for pre-migration rig-placed agent beads;
+an empty rig result is expected and handled.`,
 	RunE: runAgentsResolve,
 }
 
@@ -108,9 +116,12 @@ func runAgentsResolve(cmd *cobra.Command, _ []string) error {
 		}
 		return fmt.Errorf("%s", message)
 	}
-	if rig != "" && agentBeadSourceIsTown(match.Source) && !agentsResolveJSON {
-		return fmt.Errorf("agent bead %s was found only in %s; patrol await/state commands require a rig-local agent bead", match.ID, match.Source)
-	}
+	// NOTE: no town-source rejection here. Agent beads are town/hq-placed by
+	// design (beads.ForAgentBead), so a --rig match found only in a town
+	// source is the normal successful resolution. Erroring on it broke
+	// `gt agents resolve --role <role> --rig <rig>` for every town-only agent
+	// bead (hq-1xbt; ga-game-refinery / ga-game-witness). The --json output
+	// still carries the provenance source for callers that need it.
 
 	if agentsResolveJSON {
 		return json.NewEncoder(cmd.OutOrStdout()).Encode(agentsResolveResult{
@@ -151,6 +162,13 @@ func findAgentBeadCandidates(cwd, currentBeadsDir string) ([]agentBeadCandidate,
 	return candidates, nil
 }
 
+// loadAgentBeadsFromDir loads agent-bead candidates from one beads database.
+// Called once for the rig DB and once for the town DB (findAgentBeadCandidates).
+// Agent beads live in the town DB by design, so the town pass is authoritative;
+// the rig pass is a legacy fallback for pre-migration rig-placed beads and
+// normally returns an empty list (ga-d6v item 5) — empty is an expected,
+// handled result here, not a silent-empty hazard, because the town pass always
+// runs alongside it.
 func loadAgentBeadsFromDir(beadsDir string, issueSource, wispSource agentBeadSource) ([]agentBeadCandidate, error) {
 	db := beads.NewWithBeadsDir(filepath.Dir(beadsDir), beadsDir)
 	var candidates []agentBeadCandidate
@@ -271,8 +289,4 @@ func agentBeadSourceRank(source agentBeadSource) int {
 	default:
 		return 99
 	}
-}
-
-func agentBeadSourceIsTown(source agentBeadSource) bool {
-	return source == agentSourceTownWisps || source == agentSourceTownIssues
 }
