@@ -385,6 +385,46 @@ func TestStaleAutoCloseExcludesAgentRoleBeads(t *testing.T) {
 	}
 }
 
+// TestAutoCloseStatusPredicateExcludesInProgress is the source-level pin for
+// hq-bmbp (mayor ruling 2026-12-06 21:49Z): hooked/in_progress beads are live
+// work BY DEFINITION and staleness auto-close must never close them, so
+// AutoClose's candidate WHERE clause and Scan's mirrored stale count must both
+// target status 'open' only. The dependency/blocker subqueries must KEEP
+// ('open', 'in_progress') on the depended-on side — a live dependency protects
+// the candidate issue regardless of the ruling.
+func TestAutoCloseStatusPredicateExcludesInProgress(t *testing.T) {
+	sourcePath := "reaper.go"
+	data, err := os.ReadFile(sourcePath)
+	if err != nil {
+		t.Fatalf("read %s: %v", sourcePath, err)
+	}
+	source := string(data)
+
+	scanBody := sourceBetween(t, source, "func Scan(", "func Reap(")
+	autoCloseBody := sourceBetween(t, source, "func AutoClose(", "// batchDeleteRows")
+
+	for _, body := range []struct {
+		name string
+		text string
+	}{
+		{name: "Scan staleQuery", text: scanBody},
+		{name: "AutoClose whereClause", text: autoCloseBody},
+	} {
+		if !strings.Contains(body.text, "i.status = 'open'") {
+			t.Fatalf("%s must target only status 'open' (hq-bmbp mayor ruling 2026-12-06)", body.name)
+		}
+		if strings.Contains(body.text, "i.status IN ('open', 'in_progress')") {
+			t.Fatalf("%s must not include in_progress in close targets (hq-bmbp)", body.name)
+		}
+		if !strings.Contains(body.text, "dep.status IN ('open', 'in_progress')") {
+			t.Fatalf("%s dependency exclusion must keep treating in_progress deps as active", body.name)
+		}
+		if !strings.Contains(body.text, "blocker.status IN ('open', 'in_progress')") {
+			t.Fatalf("%s blocker exclusion must keep treating in_progress blockers as active", body.name)
+		}
+	}
+}
+
 // TestReapExcludesHookedWisps verifies that wisps with status 'hooked' are never
 // reaped and never closed as molecule steps, even if they are old, have a closed
 // parent molecule, or have no parent at all. Hooked wisps are live patrol anchors.
@@ -528,6 +568,98 @@ func TestReapExcludesRecentlyActiveOldWisps(t *testing.T) {
 	}
 	if got := state.status("xw9v-mol-step"); got != "closed" {
 		t.Fatalf("xw9v-mol-step status = %q, want closed (mol-step path closes parent-closed steps regardless of activity)", got)
+	}
+}
+
+// TestAutoCloseNeverClosesInProgressIssues pins the mayor ruling 2026-12-06
+// (hq-bmbp) behaviorally: hooked/in_progress beads are live work BY DEFINITION
+// and quiet (>staleAge) in_progress items must NEVER be staleness auto-closed,
+// while quiet 'open' items still close. Also pins that the dependency
+// protection subqueries keep treating in_progress deps/blockers as active, and
+// that Scan's stale-candidate count mirrors the open-only target.
+func TestAutoCloseNeverClosesInProgressIssues(t *testing.T) {
+	now := time.Now().UTC()
+	quiet := now.Add(-48 * time.Hour)
+	fresh := now.Add(-1 * time.Hour)
+	state := &fakeReaperState{
+		issueRows: map[string]*fakeIssue{
+			"quiet-in-progress":    {id: "quiet-in-progress", title: "live in_progress work", status: "in_progress", priority: 2, issueType: "task", updatedAt: quiet},
+			"quiet-hooked":         {id: "quiet-hooked", title: "hooked live work", status: "hooked", priority: 2, issueType: "task", updatedAt: quiet},
+			"quiet-open":           {id: "quiet-open", title: "stale open issue", status: "open", priority: 2, issueType: "task", updatedAt: quiet},
+			"fresh-open":           {id: "fresh-open", title: "recently updated open", status: "open", priority: 2, issueType: "task", updatedAt: fresh},
+			"p1-quiet-open":        {id: "p1-quiet-open", title: "P1 open issue", status: "open", priority: 1, issueType: "task", updatedAt: quiet},
+			"quiet-epic":           {id: "quiet-epic", title: "epic", status: "open", priority: 2, issueType: "epic", updatedAt: quiet},
+			"quiet-agent-open":     {id: "quiet-agent-open", title: "agent role bead", status: "open", priority: 2, issueType: "task", updatedAt: quiet, labels: []string{"gt:agent"}},
+			"blocked-open":         {id: "blocked-open", title: "depends on live work", status: "open", priority: 2, issueType: "task", updatedAt: quiet},
+			"blocking-in-progress": {id: "blocking-in-progress", title: "blocks live work", status: "open", priority: 2, issueType: "task", updatedAt: quiet},
+		},
+		deps: []fakeDep{
+			// blocked-open depends on a QUIET in_progress issue: the dep
+			// exclusion still treats in_progress as active (protection kept).
+			{id: "dep-blocked", issueID: "blocked-open", dependsOnIssueID: "quiet-in-progress", depType: "blocks"},
+			// quiet-in-progress depends on blocking-open: an in_progress issue
+			// still protects its open blocker.
+			{id: "dep-blocking", issueID: "quiet-in-progress", dependsOnIssueID: "blocking-in-progress", depType: "blocks"},
+		},
+		ops: map[int][]string{},
+	}
+	db := openFakeReaperDB(t, state)
+	t.Cleanup(func() { _ = db.Close() })
+
+	staleAge := 24 * time.Hour
+
+	// Dry run: only quiet-open is a candidate; nothing mutates.
+	dry, err := AutoClose(db, "testdb", staleAge, true)
+	if err != nil {
+		t.Fatalf("dry-run AutoClose: %v", err)
+	}
+	if dry.Closed != 1 {
+		t.Fatalf("dry-run Closed = %d, want 1 (only quiet-open)", dry.Closed)
+	}
+	if len(dry.ClosedEntries) != 1 || dry.ClosedEntries[0].ID != "quiet-open" {
+		t.Fatalf("dry-run ClosedEntries = %+v, want exactly [quiet-open]", dry.ClosedEntries)
+	}
+	for _, id := range []string{"quiet-in-progress", "quiet-hooked", "quiet-open"} {
+		if got := state.issueRows[id].status; got == "closed" {
+			t.Fatalf("dry-run closed %s", id)
+		}
+	}
+
+	// Scan's stale-candidate count mirrors the open-only target (hq-bmbp):
+	// in_progress items are live work, not stale candidates. Checked BEFORE the
+	// real run so quiet-open is still open at scan time.
+	scan, err := Scan(db, "testdb", 24*time.Hour, 7*24*time.Hour, 7*24*time.Hour, staleAge)
+	if err != nil {
+		t.Fatalf("Scan: %v", err)
+	}
+	if scan.StaleCandidates != 1 {
+		t.Fatalf("Scan StaleCandidates = %d, want 1 (in_progress items are not stale candidates)", scan.StaleCandidates)
+	}
+
+	// Real run: quiet-open closes; live and protected work survives.
+	real, err := AutoClose(db, "testdb", staleAge, false)
+	if err != nil {
+		t.Fatalf("AutoClose: %v", err)
+	}
+	if real.Closed != 1 {
+		t.Fatalf("AutoClose Closed = %d, want 1", real.Closed)
+	}
+	if got := state.issueRows["quiet-open"].status; got != "closed" {
+		t.Fatalf("quiet-open status = %q, want closed (old and quiet)", got)
+	}
+	for _, tc := range []struct{ id, want string }{
+		{"quiet-in-progress", "in_progress"}, // live work: never auto-close (hq-bmbp)
+		{"quiet-hooked", "hooked"},           // live work: never auto-close
+		{"fresh-open", "open"},               // recently updated
+		{"p1-quiet-open", "open"},            // P0/P1 excluded
+		{"quiet-epic", "open"},               // epics excluded
+		{"quiet-agent-open", "open"},         // infrastructure labels excluded (ga-8v5)
+		{"blocked-open", "open"},             // live in_progress dependency protects it
+		{"blocking-in-progress", "open"},     // in_progress issue protects its blocker
+	} {
+		if got := state.issueRows[tc.id].status; got != tc.want {
+			t.Fatalf("%s status = %q, want %q", tc.id, got, tc.want)
+		}
 	}
 }
 
@@ -878,10 +1010,22 @@ type fakeDep struct {
 	depType           string
 }
 
+// fakeIssue models a row of the issues table for AutoClose tests (hq-bmbp).
+type fakeIssue struct {
+	id        string
+	title     string
+	status    string
+	priority  int
+	issueType string
+	updatedAt time.Time
+	labels    []string
+}
+
 type fakeReaperState struct {
 	mu                sync.Mutex
 	wisps             map[string]*fakeWisp
 	issues            map[string]bool
+	issueRows         map[string]*fakeIssue // issues-table rows for AutoClose tests (hq-bmbp); nil-safe when unused
 	deps              []fakeDep
 	nextConn          int
 	ops               map[int][]string
@@ -1070,6 +1214,93 @@ func (s *fakeReaperState) openCountLocked() int {
 	return count
 }
 
+// autoCloseInfraLabels mirrors the label exclusion list in AutoClose's
+// whereClause (ga-8v5 + hq-bmbp).
+var autoCloseInfraLabels = map[string]bool{
+	"gt:standing-orders": true,
+	"gt:keep":            true,
+	"gt:role":            true,
+	"gt:rig":             true,
+	"gt:agent":           true,
+}
+
+// issueStatusLocked returns the issues-table status for an id, or "" when the
+// issue is unknown (mirrors an INNER JOIN miss on the dependency subqueries).
+func (s *fakeReaperState) issueStatusLocked(id string) string {
+	if iss := s.issueRows[id]; iss != nil {
+		return iss.status
+	}
+	return ""
+}
+
+// autoCloseCandidateIDsLocked mirrors AutoClose's WHERE clause (hq-bmbp):
+// only 'open' issues are closable — hooked/in_progress beads are live work BY
+// DEFINITION (mayor ruling 2026-12-06) and are never candidates, no matter how
+// quiet. The dependency/blocker exclusions keep ('open', 'in_progress') on the
+// DEPENDED-ON side: a live dependency or blocker protects the candidate.
+func (s *fakeReaperState) autoCloseCandidateIDsLocked(cutoff time.Time) []string {
+	var ids []string
+	for id, iss := range s.issueRows {
+		if iss.status != "open" {
+			continue
+		}
+		if !iss.updatedAt.Before(cutoff) {
+			continue
+		}
+		if iss.priority <= 1 {
+			continue
+		}
+		if iss.issueType == "epic" || iss.issueType == "convoy" {
+			continue
+		}
+		labelExcluded := false
+		for _, l := range iss.labels {
+			if autoCloseInfraLabels[l] {
+				labelExcluded = true
+				break
+			}
+		}
+		if labelExcluded {
+			continue
+		}
+		blocked := false
+		for _, dep := range s.deps {
+			// Candidate depends on a live issue (first subquery)...
+			if dep.issueID == id && dep.dependsOnIssueID != "" {
+				if st := s.issueStatusLocked(dep.dependsOnIssueID); st == "open" || st == "in_progress" {
+					blocked = true
+					break
+				}
+			}
+			// ...or the candidate blocks a live issue (second subquery).
+			if dep.dependsOnIssueID == id && dep.issueID != "" {
+				if st := s.issueStatusLocked(dep.issueID); st == "open" || st == "in_progress" {
+					blocked = true
+					break
+				}
+			}
+		}
+		if blocked {
+			continue
+		}
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	return ids
+}
+
+// autoCloseRowsLocked renders the AutoClose candidate SELECT result
+// (id, title, updated_at) for the fake driver.
+func (s *fakeReaperState) autoCloseRowsLocked(cutoff time.Time) *fakeReaperRows {
+	ids := s.autoCloseCandidateIDsLocked(cutoff)
+	rows := make([][]driver.Value, 0, len(ids))
+	for _, id := range ids {
+		iss := s.issueRows[id]
+		rows = append(rows, []driver.Value{iss.id, iss.title, iss.updatedAt})
+	}
+	return &fakeReaperRows{cols: []string{"id", "title", "updated_at"}, rows: rows}
+}
+
 type fakeReaperDriver struct {
 	state *fakeReaperState
 }
@@ -1125,8 +1356,19 @@ func (c *fakeReaperConn) QueryContext(_ context.Context, query string, args []dr
 		return fakeCountRows(c.state.openCountLocked()), nil
 	case strings.Contains(normalized, "SELECT COUNT(*) FROM wisps w") && strings.Contains(normalized, "w.status = 'closed'"):
 		return fakeCountRows(0), nil
-	case strings.Contains(normalized, "SELECT COUNT(*) FROM issues") || strings.Contains(normalized, "gt:message"):
+	case strings.Contains(normalized, "gt:message"):
+		// Mail candidate count (Scan + Purge, qualified or unqualified):
+		// no fake closed mail issues.
 		return fakeCountRows(0), nil
+	case strings.Contains(normalized, "SELECT COUNT(*) FROM issues"):
+		// Scan stale-issue count: mirrors AutoClose's open-only target (hq-bmbp).
+		return fakeCountRows(len(c.state.autoCloseCandidateIDsLocked(namedTime(args)))), nil
+	case strings.Contains(normalized, "SELECT i.id, i.title, i.updated_at FROM issues i"):
+		// AutoClose candidate SELECT (hq-bmbp: open-only targets).
+		if err := validateAutoCloseQuery(normalized); err != nil {
+			return nil, err
+		}
+		return c.state.autoCloseRowsLocked(namedTime(args)), nil
 	case strings.Contains(normalized, "SELECT COALESCE(w.wisp_type, 'unknown')"):
 		// Purge digest query: no closed-wisp purge candidates in fake state.
 		return &fakeReaperRows{cols: []string{"wtype", "cnt"}}, nil
@@ -1166,6 +1408,18 @@ func (c *fakeReaperConn) ExecContext(_ context.Context, query string, args []dri
 			id, _ := arg.Value.(string)
 			if w := c.state.wisps[id]; w != nil && isOpenWispStatus(w.status) {
 				w.status = "closed"
+				affected++
+			}
+		}
+		return fakeReaperResult(affected), nil
+	case strings.Contains(normalized, "issues SET status = 'closed'"):
+		// AutoClose two-step UPDATE (hq-bmbp): the candidate SELECT already
+		// filtered to open-only targets; close each requested issue id.
+		affected := int64(0)
+		for _, arg := range args {
+			id, _ := arg.Value.(string)
+			if iss := c.state.issueRows[id]; iss != nil {
+				iss.status = "closed"
 				affected++
 			}
 		}
@@ -1272,6 +1526,28 @@ func validateMoleculeStepQuery(query string, mrProtection bool) error {
 	if mrProtection {
 		// ga-g2o: gt:merge-request-labeled wisps must be excluded.
 		required = append(required, "FROM wisp_labels", mrLabelExcludeWhere)
+	}
+	return requireSQL(query, required...)
+}
+
+// validateAutoCloseQuery pins the hq-bmbp status predicate at the query level:
+// AutoClose's candidate SELECT must target 'open' issues ONLY — hooked/in_progress
+// beads are live work BY DEFINITION (mayor ruling 2026-12-06 21:49Z) and must
+// never become close candidates. The dependency/blocker subqueries must KEEP
+// ('open', 'in_progress') on the depended-on side: a live dependency protects
+// the candidate regardless of the ruling.
+func validateAutoCloseQuery(query string) error {
+	if strings.Contains(query, "i.status IN ('open', 'in_progress')") {
+		return fmt.Errorf("AutoClose must not include in_progress in close targets (hq-bmbp): %s", query)
+	}
+	required := []string{
+		"i.status = 'open'",
+		"i.updated_at < ?",
+		"i.priority > 1",
+		"i.issue_type NOT IN ('epic', 'convoy')",
+		"'gt:standing-orders', 'gt:keep', 'gt:role', 'gt:rig', 'gt:agent'",
+		"dep.status IN ('open', 'in_progress')",
+		"blocker.status IN ('open', 'in_progress')",
 	}
 	return requireSQL(query, required...)
 }

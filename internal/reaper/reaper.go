@@ -433,9 +433,13 @@ func Scan(db *sql.DB, dbName string, maxAge, purgeAge, mailDeleteAge, staleIssue
 	// AutoClose: agent beads go staleness-silent while their sessions patrol,
 	// so counting them as stale candidates reports closes auto-close must never
 	// make (ga-8v5: live gt:agent bead ga-game-witness counted AND closed).
+	// Status predicate mirrors AutoClose's open-only target (hq-bmbp, mayor
+	// ruling 2026-12-06): hooked/in_progress beads are live work by definition
+	// and auto-close must never close them, so they are not stale candidates —
+	// counting them would report closes that can never happen.
 	staleQuery := `
 		SELECT COUNT(*) FROM issues i
-		WHERE i.status IN ('open', 'in_progress')
+		WHERE i.status = 'open'
 		AND i.updated_at < ?
 		AND i.priority > 1
 		AND i.issue_type NOT IN ('epic', 'convoy')
@@ -961,6 +965,9 @@ func purgeDanglingWispDeps(db *sql.DB, dbName string, dryRun bool) (int, error) 
 }
 
 // AutoClose closes issues that have been open with no updates past staleAge.
+// Only status 'open' is targeted: hooked/in_progress beads are live work BY
+// DEFINITION (mayor ruling 2026-12-06 21:49Z, hq-bmbp) and are never
+// auto-closed, no matter how quiet they get.
 // Excludes P0/P1 priority, epics, hooked/pinned issues, standing-order and
 // infrastructure/role labels (gt:role, gt:rig, gt:agent — live agent role
 // beads, ga-8v5), and issues with active dependencies.
@@ -978,7 +985,12 @@ func AutoClose(db *sql.DB, dbName string, staleAge time.Duration, dryRun bool) (
 	// convoy while its tracked beads are open orphans them from dispatch
 	// tracking and causes duplicate dispatches (hq-qouv/hq-shb1 incident).
 	whereClause := fmt.Sprintf(`
-		i.status IN ('open', 'in_progress')
+		// Only 'open' is closable (mayor ruling 2026-12-06 21:49Z, hq-bmbp):
+		// hooked/in_progress beads are live work BY DEFINITION and must never
+		// be staleness auto-closed. The dependency subqueries below keep
+		// ('open', 'in_progress') on purpose: a live dependency or blocker
+		// protects the candidate issue regardless of this ruling.
+		i.status = 'open'
 		AND i.updated_at < ?
 		AND i.priority > 1
 		AND i.issue_type NOT IN ('epic', 'convoy')
