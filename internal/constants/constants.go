@@ -160,6 +160,18 @@ const (
 	// (gt-058d)
 	FileLastHandoffTS = "last_handoff_ts"
 
+	// FilePredecessorSession records the server-side session being replaced by
+	// a handoff respawn (session ID, owning frontend PID + start ticks, work
+	// directory). The respawn preamble runs "gt handoff-reap --file <this>" in
+	// the fresh pane, which terminates the predecessor's server-side session
+	// once its frontend is confirmed dead. Prevents orphaned sessions from
+	// surviving pane respawns inside the shared opencode serve (hq-53e/hq-ccc).
+	FilePredecessorSession = "predecessor-session.json"
+
+	// FileHandoffReapLog is the append-only audit trail of handoff-reap runs,
+	// written next to FilePredecessorSession in .runtime/.
+	FileHandoffReapLog = "handoff-reap.log"
+
 	// FileQuotaJSON is the quota state file in mayor/.
 	FileQuotaJSON = "quota.json"
 )

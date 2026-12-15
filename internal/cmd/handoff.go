@@ -347,6 +347,13 @@ func runHandoff(cmd *cobra.Command, args []string) error {
 		_ = os.WriteFile(markerPath, []byte(currentSession), 0644)
 	}
 
+	// Record the predecessor for orphan-session termination (hq-53e/hq-ccc).
+	// The respawn preamble runs `gt handoff-reap` in the fresh pane, which
+	// terminates this session's server-side counterpart once the old frontend
+	// is confirmed dead — otherwise the session survives inside the shared
+	// opencode serve and keeps taking turns as an orphan.
+	recordPredecessorForHandoff(t, pane, currentSession, agent)
+
 	// Record handoff time for cooldown enforcement (gt-058d).
 	recordHandoffTime()
 
@@ -554,6 +561,12 @@ func runHandoffCycle() error {
 
 	// Record handoff time for cooldown enforcement (gt-058d).
 	recordHandoffTime()
+
+	// Record the predecessor for orphan-session termination (hq-53e/hq-ccc) —
+	// same mechanism as gt handoff: the cycle's respawn preamble runs
+	// `gt handoff-reap` and terminates this session's server-side counterpart
+	// once the old frontend is confirmed dead.
+	recordPredecessorForHandoff(t, pane, currentSession, sessionToGTRole(currentSession))
 
 	// Log cycle event AFTER persistence succeeds.
 	if townRoot, err := workspace.FindFromCwd(); err == nil && townRoot != "" {
@@ -1011,7 +1024,30 @@ func buildRestartCommandWithOpts(sessionName string, opts buildRestartCommandOpt
 	}
 
 	envCmd := config.PrependEnv(execPrefix+runtimeCmd, envMap)
-	return cdPrefix + envCmd, nil
+
+	// Orphan-session termination preamble (hq-53e root cause of hq-ccc).
+	// gt handoff / gt handoff --cycle record the predecessor's server-side
+	// session identity to <workDir>/.runtime/predecessor-session.json before
+	// respawning. The fresh pane's first action is to run `gt handoff-reap`
+	// against that record: once respawn-pane -k has killed the old frontend,
+	// the reaper terminates the predecessor's server-side session in the
+	// shared opencode serve — otherwise it survives as an orphan that keeps
+	// taking turns (duplicate patrols, wisp races, echo-wake chains).
+	// Strictly best-effort: output is discarded, the reaper exits 0 on every
+	// path, and a missing record is a no-op — agent startup is never blocked.
+	var preamble string
+	if runtime.GOOS != "windows" {
+		recordPath := filepath.Join(workDir, constants.DirRuntime, constants.FilePredecessorSession)
+		if !strings.ContainsRune(recordPath, '\'') {
+			reapBin, exeErr := os.Executable()
+			if exeErr != nil || reapBin == "" || strings.ContainsRune(reapBin, '\'') {
+				reapBin = "gt"
+			}
+			preamble = fmt.Sprintf("%s handoff-reap --file '%s' >/dev/null 2>&1; ", reapBin, recordPath)
+		}
+	}
+
+	return cdPrefix + preamble + envCmd, nil
 }
 
 // updateSessionEnvForHandoff updates the tmux session environment with the
