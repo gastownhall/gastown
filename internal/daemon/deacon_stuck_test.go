@@ -344,7 +344,10 @@ func TestProbeDeaconPaneActivity(t *testing.T) {
 		d := newProbeEnv(t)
 		writePaneContent(t, "turn output v1\n")
 		// Arm a previous-tick sample with different content (same pane pid).
-		d.deaconPaneSample = deaconPaneSample{
+		if d.deaconPaneSamples == nil {
+			d.deaconPaneSamples = make(map[string]deaconPaneSample)
+		}
+		d.deaconPaneSamples["hq-deacon"] = deaconPaneSample{
 			contentHash: hashPaneContent("older content\n"),
 			panePID:     d.deaconPanePID("hq-deacon"),
 			at:          time.Now(),
@@ -373,14 +376,14 @@ func TestProbeDeaconPaneActivity(t *testing.T) {
 		if v := d.probeDeaconPaneActivity("hq-deacon"); v != paneVerdictQuiet {
 			t.Fatalf("expected Quiet on first static probe, got %v", v)
 		}
-		if d.deaconPaneSample.quietCount != 1 {
-			t.Errorf("expected quietCount 1 after first probe, got %d", d.deaconPaneSample.quietCount)
+		if d.deaconPaneSamples["hq-deacon"].quietCount != 1 {
+			t.Errorf("expected quietCount 1 after first probe, got %d", d.deaconPaneSamples["hq-deacon"].quietCount)
 		}
 		if v := d.probeDeaconPaneActivity("hq-deacon"); v != paneVerdictQuiet {
 			t.Fatalf("expected Quiet on second static probe, got %v", v)
 		}
-		if d.deaconPaneSample.quietCount != 2 {
-			t.Errorf("expected quietCount 2 after second probe, got %d", d.deaconPaneSample.quietCount)
+		if d.deaconPaneSamples["hq-deacon"].quietCount != 2 {
+			t.Errorf("expected quietCount 2 after second probe, got %d", d.deaconPaneSamples["hq-deacon"].quietCount)
 		}
 	})
 
@@ -389,8 +392,8 @@ func TestProbeDeaconPaneActivity(t *testing.T) {
 		contentPath := writePaneContent(t, "static frozen pane\n")
 		d.probeDeaconPaneActivity("hq-deacon")
 		d.probeDeaconPaneActivity("hq-deacon")
-		if d.deaconPaneSample.quietCount != 2 {
-			t.Fatalf("precondition: expected quietCount 2, got %d", d.deaconPaneSample.quietCount)
+		if d.deaconPaneSamples["hq-deacon"].quietCount != 2 {
+			t.Fatalf("precondition: expected quietCount 2, got %d", d.deaconPaneSamples["hq-deacon"].quietCount)
 		}
 		// Pane starts streaming again.
 		if err := os.WriteFile(contentPath, []byte("new streaming output\n"), 0o644); err != nil {
@@ -399,8 +402,8 @@ func TestProbeDeaconPaneActivity(t *testing.T) {
 		if v := d.probeDeaconPaneActivity("hq-deacon"); v != paneVerdictActive {
 			t.Fatalf("expected Active after content change, got %v", v)
 		}
-		if d.deaconPaneSample.quietCount != 0 {
-			t.Errorf("expected freeze count reset on active verdict, got %d", d.deaconPaneSample.quietCount)
+		if d.deaconPaneSamples["hq-deacon"].quietCount != 0 {
+			t.Errorf("expected freeze count reset on active verdict, got %d", d.deaconPaneSamples["hq-deacon"].quietCount)
 		}
 	})
 
@@ -417,8 +420,8 @@ func TestProbeDeaconPaneActivity(t *testing.T) {
 		d := newProbeEnv(t)
 		writePaneContent(t, "static content\n")
 		d.probeDeaconPaneActivity("hq-deacon")
-		if d.deaconPaneSample.quietCount != 1 {
-			t.Fatalf("precondition: expected quietCount 1, got %d", d.deaconPaneSample.quietCount)
+		if d.deaconPaneSamples["hq-deacon"].quietCount != 1 {
+			t.Fatalf("precondition: expected quietCount 1, got %d", d.deaconPaneSamples["hq-deacon"].quietCount)
 		}
 		// Pane is killed and respawned (new frontend pid); identical startup
 		// content must not inherit the previous generation's freeze count.
@@ -426,8 +429,8 @@ func TestProbeDeaconPaneActivity(t *testing.T) {
 		if v := d.probeDeaconPaneActivity("hq-deacon"); v != paneVerdictQuiet {
 			t.Fatalf("expected Quiet for new-generation static pane, got %v", v)
 		}
-		if d.deaconPaneSample.quietCount != 1 {
-			t.Errorf("expected freeze count reset to 1 on pane generation change, got %d", d.deaconPaneSample.quietCount)
+		if d.deaconPaneSamples["hq-deacon"].quietCount != 1 {
+			t.Errorf("expected freeze count reset to 1 on pane generation change, got %d", d.deaconPaneSamples["hq-deacon"].quietCount)
 		}
 	})
 }
@@ -441,7 +444,10 @@ func TestDeaconKillDeferred_ActivePaneDefersOverride(t *testing.T) {
 	writePaneContent(t, "streaming thinking output\n")
 
 	// Previous-tick sample with older content → changed → active.
-	env.daemon.deaconPaneSample = deaconPaneSample{
+	if env.daemon.deaconPaneSamples == nil {
+		env.daemon.deaconPaneSamples = make(map[string]deaconPaneSample)
+	}
+	env.daemon.deaconPaneSamples["hq-deacon"] = deaconPaneSample{
 		contentHash: hashPaneContent("previous tick content\n"),
 		panePID:     env.daemon.deaconPanePID("hq-deacon"),
 		at:          time.Now(),

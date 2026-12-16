@@ -106,11 +106,16 @@ type deaconPaneSample struct {
 // observation identical — quietCount is incremented once per quiet probe.
 // Unknown: capture failed.
 //
-// The probe mutates d.deaconPaneSample. Like all deacon watchdog state it is
-// only accessed from the heartbeat loop goroutine — no synchronization.
+// The probe mutates d.deaconPaneSamples[sessionName]. Like all deacon
+// watchdog state it is only accessed from the heartbeat loop goroutine — no
+// synchronization. hq-9z6t: slots are per-session so the mayor prompting
+// probe cannot clobber the deacon watchdog's freeze count (or vice versa).
 func (d *Daemon) probeDeaconPaneActivity(sessionName string) paneVerdict {
 	if d.tmux == nil {
 		return paneVerdictUnknown
+	}
+	if d.deaconPaneSamples == nil {
+		d.deaconPaneSamples = make(map[string]deaconPaneSample)
 	}
 	c1, err := d.tmux.CapturePane(sessionName, deaconPaneCaptureLines)
 	if err != nil {
@@ -118,7 +123,7 @@ func (d *Daemon) probeDeaconPaneActivity(sessionName string) paneVerdict {
 	}
 	panePID := d.deaconPanePID(sessionName)
 	hash1 := hashPaneContent(c1)
-	prev := d.deaconPaneSample
+	prev := d.deaconPaneSamples[sessionName]
 	now := time.Now()
 
 	// Observation 1: a recent sample from the same pane generation.
@@ -127,7 +132,7 @@ func (d *Daemon) probeDeaconPaneActivity(sessionName string) paneVerdict {
 		if prev.contentHash != hash1 {
 			// Changed since the last tick — actively working; no second
 			// sample needed.
-			d.deaconPaneSample = deaconPaneSample{contentHash: hash1, panePID: panePID, at: now}
+			d.deaconPaneSamples[sessionName] = deaconPaneSample{contentHash: hash1, panePID: panePID, at: now}
 			return paneVerdictActive
 		}
 		// Identical to the last tick: confirm with an in-tick second sample
@@ -138,10 +143,10 @@ func (d *Daemon) probeDeaconPaneActivity(sessionName string) paneVerdict {
 			return paneVerdictUnknown
 		}
 		if hashPaneContent(c2) != hash1 {
-			d.deaconPaneSample = deaconPaneSample{contentHash: hashPaneContent(c2), panePID: panePID, at: time.Now()}
+			d.deaconPaneSamples[sessionName] = deaconPaneSample{contentHash: hashPaneContent(c2), panePID: panePID, at: time.Now()}
 			return paneVerdictActive
 		}
-		d.deaconPaneSample = deaconPaneSample{contentHash: hash1, panePID: panePID, at: time.Now(), quietCount: prev.quietCount + 1}
+		d.deaconPaneSamples[sessionName] = deaconPaneSample{contentHash: hash1, panePID: panePID, at: time.Now(), quietCount: prev.quietCount + 1}
 		return paneVerdictQuiet
 	}
 
@@ -153,10 +158,10 @@ func (d *Daemon) probeDeaconPaneActivity(sessionName string) paneVerdict {
 		return paneVerdictUnknown
 	}
 	if hashPaneContent(c2) != hash1 {
-		d.deaconPaneSample = deaconPaneSample{contentHash: hashPaneContent(c2), panePID: panePID, at: time.Now()}
+		d.deaconPaneSamples[sessionName] = deaconPaneSample{contentHash: hashPaneContent(c2), panePID: panePID, at: time.Now()}
 		return paneVerdictActive
 	}
-	d.deaconPaneSample = deaconPaneSample{contentHash: hash1, panePID: panePID, at: time.Now(), quietCount: 1}
+	d.deaconPaneSamples[sessionName] = deaconPaneSample{contentHash: hash1, panePID: panePID, at: time.Now(), quietCount: 1}
 	return paneVerdictQuiet
 }
 

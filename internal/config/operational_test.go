@@ -506,3 +506,59 @@ func TestPressureThresholds_JSON(t *testing.T) {
 		t.Errorf("JSON max sessions: got %v, want 8", raw.Daemon.PressureMaxSessionsV())
 	}
 }
+
+func TestMayorThresholds_Defaults(t *testing.T) {
+	t.Parallel()
+
+	// Nil OperationalConfig should return the defaults (hq-9z6t — match the
+	// live GTM watchdog: 3 unread / 60m).
+	var op *OperationalConfig
+	mayor := op.GetMayorConfig()
+
+	if got := mayor.UnreadMinV(); got != DefaultMayorUnreadMin {
+		t.Errorf("UnreadMin: got %v, want %v", got, DefaultMayorUnreadMin)
+	}
+	if got := mayor.CooldownD(); got != DefaultMayorPromptCooldown {
+		t.Errorf("Cooldown: got %v, want %v", got, DefaultMayorPromptCooldown)
+	}
+}
+
+func TestMayorThresholds_Configured(t *testing.T) {
+	t.Parallel()
+
+	unreadMin := 7
+	op := &OperationalConfig{
+		Mayor: &MayorThresholds{
+			UnreadMin: &unreadMin,
+			Cooldown:  "15m",
+		},
+	}
+	mayor := op.GetMayorConfig()
+
+	if got := mayor.UnreadMinV(); got != 7 {
+		t.Errorf("UnreadMin: got %v, want 7", got)
+	}
+	if got := mayor.CooldownD(); got != 15*time.Minute {
+		t.Errorf("Cooldown: got %v, want 15m", got)
+	}
+}
+
+func TestMayorThresholds_JSONKeys(t *testing.T) {
+	t.Parallel()
+
+	// Pins the settings/config.json key surface: operational.mayor.unread_min
+	// and operational.mayor.cooldown.
+	var raw struct {
+		Mayor *MayorThresholds `json:"mayor"`
+	}
+	data := `{"mayor":{"unread_min":5,"cooldown":"45m"}}`
+	if err := json.Unmarshal([]byte(data), &raw); err != nil {
+		t.Fatal(err)
+	}
+	if got := raw.Mayor.UnreadMinV(); got != 5 {
+		t.Errorf("JSON unread_min: got %v, want 5", got)
+	}
+	if got := raw.Mayor.CooldownD(); got != 45*time.Minute {
+		t.Errorf("JSON cooldown: got %v, want 45m", got)
+	}
+}
