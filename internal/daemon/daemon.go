@@ -88,9 +88,12 @@ type Daemon struct {
 	deaconPauseSeen bool
 	deaconResumeAt  time.Time
 
-	// hq-ek6i pane-activity sampler state (last observation + freeze count).
+	// hq-ek6i pane-activity sampler state (last observation + freeze count),
+	// keyed by session name. hq-9z6t: the mayor prompting probe shares
+	// probeDeaconPaneActivity, so samples are per-session — a mayor probe
+	// must not clobber the deacon watchdog's freeze count (or vice versa).
 	// Only accessed from heartbeat loop goroutine - no sync needed.
-	deaconPaneSample deaconPaneSample
+	deaconPaneSamples map[string]deaconPaneSample
 
 	// syncFailures tracks consecutive git pull failures per workdir.
 	// Used to escalate logging from WARN to ERROR after repeated failures.
@@ -131,6 +134,12 @@ type Daemon struct {
 	// triggers a zombie restart, debouncing transient gaps during handoffs.
 	// Only accessed from heartbeat loop goroutine - no sync needed.
 	mayorZombieCount int
+
+	// mayorLastPokeAt timestamps the last condition-based mayor mail prompt
+	// (hq-9z6t cooldown anchor). A daemon restart resets it — acceptable:
+	// prompting is a nudge-tier convenience with the host GTM watchdog as
+	// backstop. Only accessed from heartbeat loop goroutine - no sync needed.
+	mayorLastPokeAt time.Time
 
 	// rigPool runs per-rig heartbeat operations (witness checks, refinery checks,
 	// polecat health, idle reaping, branch pruning) with bounded concurrency and
@@ -959,6 +968,13 @@ func (d *Daemon) heartbeat(state *State) {
 
 	// 6. Ensure Mayor is running (restart if dead)
 	d.ensureMayorRunning()
+
+	// 6b. Condition-based Mayor prompting (hq-9z6t): poke the Mayor when its
+	// mailbox piles up unread mail, the pane is quiet, and the cooldown has
+	// elapsed. Opt-in via patrols.mayor (default disabled); nudge-tier only —
+	// a live Mayor is never a restart candidate here. Inherits the E-stop
+	// gating from heartbeat() above.
+	d.checkMayorPrompting()
 
 	// 6.5. Handle Dog lifecycle: cleanup stuck dogs and dispatch plugins
 	// Pressure-gated: dog dispatch spawns new agent sessions.
@@ -1864,13 +1880,15 @@ func (d *Daemon) deaconKillDeferred(sessionName string, elapsed, limit time.Dura
 		// Quiet pane: require sustained freeze (quorum of consecutive quiet
 		// probes) before the override kill, so a quiet moment between output
 		// bursts cannot be mistaken for a hang on first sighting.
-		if d.deaconPaneSample.quietCount < deaconKillFreezeQuorum {
+		// hq-9z6t: samples are per-session; read this session's slot.
+		freezeCount := d.deaconPaneSamples[sessionName].quietCount
+		if freezeCount < deaconKillFreezeQuorum {
 			d.logger.Printf("Stuck-agent-dog: liveness gate — %s %s exceeds %s, pane quiet (%d/%d freeze probes); deferring kill pending freeze confirmation (hq-ek6i)",
-				elapsedDesc, elapsed.Round(time.Minute), limitDesc, d.deaconPaneSample.quietCount, deaconKillFreezeQuorum)
+				elapsedDesc, elapsed.Round(time.Minute), limitDesc, freezeCount, deaconKillFreezeQuorum)
 			return true
 		}
 		d.logger.Printf("Stuck-agent-dog: liveness gate overridden — pane frontend alive but %s %s exceeds %s AND pane frozen across %d consecutive probes; proceeding with kill (hq-ek6i)",
-			elapsedDesc, elapsed.Round(time.Minute), limitDesc, d.deaconPaneSample.quietCount)
+			elapsedDesc, elapsed.Round(time.Minute), limitDesc, freezeCount)
 		return false
 	}
 	d.logger.Printf("Stuck-agent-dog: liveness gate — pane frontend alive, %s %s within %s; deferring kill to avoid orphaning the server-side session (hq-ccc)",

@@ -243,6 +243,9 @@ type OperationalConfig struct {
 
 	// Witness configures witness patrol thresholds.
 	Witness *WitnessThresholds `json:"witness,omitempty"`
+
+	// Mayor configures the condition-based mayor prompting thresholds (hq-9z6t).
+	Mayor *MayorThresholds `json:"mayor,omitempty"`
 }
 
 // SessionThresholds configures session management timeouts.
@@ -499,6 +502,20 @@ type WitnessThresholds struct {
 	// possibly stuck at startup (e.g., auth 401 blocking initialization, default "5m").
 	// The witness exposes the signal; patrol formula decides whether to escalate.
 	HeartbeatStartupGrace string `json:"heartbeat_startup_grace,omitempty"`
+}
+
+// MayorThresholds configures the condition-based mayor prompting heartbeat
+// step (hq-9z6t). The daemon pokes the Mayor when its mailbox has piled up
+// unread mail, the pane is quiet, and the cooldown has elapsed. Defaults
+// match the live GTM watchdog (3 unread / 60m).
+type MayorThresholds struct {
+	// UnreadMin is the mayor unread mail count that triggers a prompt
+	// (default 3).
+	UnreadMin *int `json:"unread_min,omitempty"`
+
+	// Cooldown is the minimum interval between mayor prompts
+	// (default "60m").
+	Cooldown string `json:"cooldown,omitempty"`
 }
 
 // DefaultOperationalConfig returns an OperationalConfig with all defaults.

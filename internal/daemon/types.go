@@ -115,22 +115,23 @@ type PatrolConfig struct {
 
 // PatrolsConfig holds configuration for all patrols.
 type PatrolsConfig struct {
-	Refinery       *PatrolConfig          `json:"refinery,omitempty"`
-	Witness        *PatrolConfig          `json:"witness,omitempty"`
-	Deacon         *PatrolConfig          `json:"deacon,omitempty"`
-	Handler        *PatrolConfig          `json:"handler,omitempty"`
-	DoltServer     *DoltServerConfig      `json:"dolt_server,omitempty"`
-	DoltRemotes    *DoltRemotesConfig     `json:"dolt_remotes,omitempty"`
-	DoltBackup     *DoltBackupConfig      `json:"dolt_backup,omitempty"`
-	JsonlGitBackup *JsonlGitBackupConfig  `json:"jsonl_git_backup,omitempty"`
-	WispReaper     *WispReaperConfig      `json:"wisp_reaper,omitempty"`
-	DoctorDog      *DoctorDogConfig       `json:"doctor_dog,omitempty"`
-	CompactorDog           *CompactorDogConfig            `json:"compactor_dog,omitempty"`
-	CheckpointDog          *CheckpointDogConfig           `json:"checkpoint_dog,omitempty"`
-	ScheduledMaintenance   *ScheduledMaintenanceConfig    `json:"scheduled_maintenance,omitempty"`
-	MainBranchTest         *MainBranchTestConfig          `json:"main_branch_test,omitempty"`
-	QuotaDog               *QuotaDogConfig                `json:"quota_dog,omitempty"`
-	RestartTracker         *RestartTrackerConfig          `json:"restart_tracker,omitempty"`
+	Refinery             *PatrolConfig               `json:"refinery,omitempty"`
+	Witness              *PatrolConfig               `json:"witness,omitempty"`
+	Deacon               *PatrolConfig               `json:"deacon,omitempty"`
+	Handler              *PatrolConfig               `json:"handler,omitempty"`
+	Mayor                *PatrolConfig               `json:"mayor,omitempty"`
+	DoltServer           *DoltServerConfig           `json:"dolt_server,omitempty"`
+	DoltRemotes          *DoltRemotesConfig          `json:"dolt_remotes,omitempty"`
+	DoltBackup           *DoltBackupConfig           `json:"dolt_backup,omitempty"`
+	JsonlGitBackup       *JsonlGitBackupConfig       `json:"jsonl_git_backup,omitempty"`
+	WispReaper           *WispReaperConfig           `json:"wisp_reaper,omitempty"`
+	DoctorDog            *DoctorDogConfig            `json:"doctor_dog,omitempty"`
+	CompactorDog         *CompactorDogConfig         `json:"compactor_dog,omitempty"`
+	CheckpointDog        *CheckpointDogConfig        `json:"checkpoint_dog,omitempty"`
+	ScheduledMaintenance *ScheduledMaintenanceConfig `json:"scheduled_maintenance,omitempty"`
+	MainBranchTest       *MainBranchTestConfig       `json:"main_branch_test,omitempty"`
+	QuotaDog             *QuotaDogConfig             `json:"quota_dog,omitempty"`
+	RestartTracker       *RestartTrackerConfig       `json:"restart_tracker,omitempty"`
 }
 
 // DoltRemotesConfig holds configuration for the dolt_remotes patrol.
@@ -196,14 +197,14 @@ type JsonlGitBackupConfig struct {
 
 // DaemonPatrolConfig is the structure of mayor/daemon.json.
 type DaemonPatrolConfig struct {
-	Type      string            `json:"type"`
-	Version   int               `json:"version"`
-	Heartbeat *PatrolConfig     `json:"heartbeat,omitempty"`
-	Patrols   *PatrolsConfig    `json:"patrols,omitempty"`
+	Type      string         `json:"type"`
+	Version   int            `json:"version"`
+	Heartbeat *PatrolConfig  `json:"heartbeat,omitempty"`
+	Patrols   *PatrolsConfig `json:"patrols,omitempty"`
 	// Env holds environment variables to set at startup.
 	// Propagated to all sessions spawned by the daemon and read by gt up/mayor attach.
 	// Example: {"GT_DOLT_PORT": "43211"}
-	Env       map[string]string `json:"env,omitempty"`
+	Env map[string]string `json:"env,omitempty"`
 }
 
 // PatrolConfigFile returns the path to the patrol config file.
@@ -307,6 +308,16 @@ func IsPatrolEnabled(config *DaemonPatrolConfig, patrol string) bool {
 			return false
 		}
 		return config.Patrols.QuotaDog.Enabled
+	}
+	// mayor prompting (hq-9z6t) is opt-in: the GTM hard boundary requires
+	// reviewer GREEN + Overseer GO before enabling, so it defaults to
+	// disabled like dolt_remotes. Code landing default-disabled is the safe
+	// MR; flipping patrols.mayor in mayor/daemon.json is a config change.
+	if patrol == "mayor" {
+		if config == nil || config.Patrols == nil || config.Patrols.Mayor == nil {
+			return false
+		}
+		return config.Patrols.Mayor.Enabled
 	}
 
 	if config == nil || config.Patrols == nil {
