@@ -2743,8 +2743,18 @@ func stripOverlayCLAUDEmd(g *git.Git, defaultBranch, baseRef string) bool {
 // operation but are never deleted, accumulating hundreds of rows that pollute
 // bd ready/list output. (hq-6161m)
 //
+// Provenance (hq-tq8q): the bd subprocess records every wisp deletion to the
+// durable .beads/interactions.jsonl audit log (wisp rows are dolt_ignore'd, so
+// that log is the only record of who deleted them). We tag this call with
+// BD_PROVENANCE_ORIGIN=gt-done so an auditor can distinguish a gt-done-triggered
+// purge from a manual `bd purge`. The marker is unset immediately after the
+// synchronous call so it cannot leak to other bd invocations.
+//
 // Best-effort: errors are logged but don't block gt done completion.
 func purgeClosedEphemeralBeads(bd *beads.Beads) {
+	os.Setenv("BD_PROVENANCE_ORIGIN", "gt-done") //nolint:gosec // fixed provenance marker, not user input
+	defer os.Unsetenv("BD_PROVENANCE_ORIGIN")
+
 	out, err := bd.Run("purge", "--force", "--quiet")
 	if err != nil {
 		// Non-fatal: purge failure shouldn't block session completion
