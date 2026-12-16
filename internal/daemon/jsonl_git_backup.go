@@ -706,17 +706,40 @@ func isTestPollution(record map[string]interface{}) bool {
 	return false
 }
 
+// splitJSONLLines splits a JSONL byte buffer into lines, mirroring
+// bufio.Scanner's ScanLines semantics (trailing newline — and any trailing
+// carriage return — stripped) WITHOUT a token-length cap.
+//
+// JSONL records can contain arbitrarily long lines: the ga-10d notes field
+// crossed 531KB on 2026-12-16 and grows monotonically. A bufio.Scanner at a
+// fixed token limit stops at such a line WITHOUT surfacing an error, silently
+// dropping the remainder of the buffer from the export or verification scan
+// (hq-eokm, sibling of hq-lpkd). Slicing on '\n' is cap-free and zero-copy
+// (sub-slices of the input buffer); callers skip empty tokens as before.
+func splitJSONLLines(data []byte) [][]byte {
+	var lines [][]byte
+	for len(data) > 0 {
+		i := bytes.IndexByte(data, '\n')
+		if i < 0 {
+			lines = append(lines, bytes.TrimSuffix(data, []byte("\r")))
+			break
+		}
+		lines = append(lines, bytes.TrimSuffix(data[:i], []byte("\r")))
+		data = data[i+1:]
+	}
+	return lines
+}
+
 // filterTestPollution removes test-data records from a JSONL byte buffer.
 // Returns the filtered buffer and the number of records removed.
+//
+// Line splitting is cap-free (splitJSONLLines): a JSONL record larger than
+// any scanner token limit must not silently truncate the rest of the file
+// out of the export (hq-eokm).
 func filterTestPollution(data []byte) ([]byte, int) {
-	scanner := bufio.NewScanner(bytes.NewReader(data))
-	// Increase buffer for large JSONL lines.
-	scanner.Buffer(make([]byte, 0, 256*1024), 1024*1024)
-
 	var out bytes.Buffer
 	removed := 0
-	for scanner.Scan() {
-		line := scanner.Bytes()
+	for _, line := range splitJSONLLines(data) {
 		if len(line) == 0 {
 			continue
 		}
@@ -1022,6 +1045,10 @@ func (d *Daemon) applyPollutionFilter(gitRepo string, databases []string) int {
 // verifyNoPollution re-scans all exported issues.jsonl files for any remaining
 // suspicious records that survived both the SQL scrub and the regex filter.
 // Returns the total number of suspicious records found across all databases.
+//
+// Line splitting is cap-free (splitJSONLLines): with the old 1MB-capped
+// scanner, a record larger than the cap stopped verification mid-file and
+// silently skipped the remainder (hq-eokm).
 func (d *Daemon) verifyNoPollution(gitRepo string, databases []string) int {
 	total := 0
 	for _, db := range databases {
@@ -1030,10 +1057,7 @@ func (d *Daemon) verifyNoPollution(gitRepo string, databases []string) int {
 		if err != nil {
 			continue
 		}
-		scanner := bufio.NewScanner(bytes.NewReader(data))
-		scanner.Buffer(make([]byte, 0, 256*1024), 1024*1024)
-		for scanner.Scan() {
-			line := scanner.Bytes()
+		for _, line := range splitJSONLLines(data) {
 			if len(line) == 0 {
 				continue
 			}

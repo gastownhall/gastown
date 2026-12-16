@@ -220,6 +220,161 @@ func TestFilterTestPollution_EmptyInput(t *testing.T) {
 	}
 }
 
+func TestSplitJSONLLines(t *testing.T) {
+	tests := []struct {
+		name  string
+		input string
+		want  []string
+	}{
+		{"empty", "", nil},
+		{"single line no trailing newline", `{"a":1}`, []string{`{"a":1}`}},
+		{"trailing newline", "{\"a\":1}\n", []string{"{\"a\":1}"}},
+		{"blank line is an empty token", "{\"a\":1}\n\n{\"b\":2}\n", []string{"{\"a\":1}", "", "{\"b\":2}"}},
+		{"only newline", "\n", []string{""}},
+		{"crlf stripped like ScanLines", "{\"a\":1}\r\n", []string{"{\"a\":1}"}},
+		{"large line survives verbatim", strings.Repeat("x", 2*1024*1024), []string{strings.Repeat("x", 2 * 1024 * 1024)}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := splitJSONLLines([]byte(tt.input))
+			gotStrs := make([]string, len(got))
+			for i, g := range got {
+				gotStrs[i] = string(g)
+			}
+			if len(gotStrs) != len(tt.want) {
+				t.Fatalf("splitJSONLLines(%q...) = %d lines, want %d", tt.input[:min(len(tt.input), 32)], len(gotStrs), len(tt.want))
+			}
+			for i := range tt.want {
+				if gotStrs[i] != tt.want[i] {
+					t.Errorf("line %d: got %q (len %d), want %q (len %d)", i, gotStrs[i][:min(len(gotStrs[i]), 32)], len(gotStrs[i]), tt.want[i][:min(len(tt.want[i]), 32)], len(tt.want[i]))
+				}
+			}
+		})
+	}
+}
+
+// TestFilterTestPollution_LargeLineNoRecordLoss pins the hq-eokm regression:
+// filterTestPollution used a bufio.Scanner with a 1MB token cap and no
+// scanner.Err() check, so any JSONL line crossing 1MB killed the scan mid-file
+// and SILENTLY dropped the remainder of the export. The ga-10d record (notes
+// field 531KB and growing monotonically) is the trigger; any future record
+// crossing 1MB would fire the same loss.
+func TestFilterTestPollution_LargeLineNoRecordLoss(t *testing.T) {
+	// >1MB line — well past the old scanner cap.
+	bigRec, err := json.Marshal(map[string]interface{}{
+		"id":    "ga-10d",
+		"title": "GTM act-of-record",
+		"notes": strings.Repeat("x", 1200*1024),
+	})
+	if err != nil {
+		t.Fatalf("marshaling large fixture: %v", err)
+	}
+	if len(bigRec) <= 1024*1024 {
+		t.Fatalf("fixture must exceed the old 1MB scanner cap: %d bytes", len(bigRec))
+	}
+
+	goodBefore, _ := json.Marshal(map[string]interface{}{"id": "gt-aaa1", "title": "Before"})
+	polluted, _ := json.Marshal(map[string]interface{}{"id": "bd-1", "title": "test thing"})
+	goodAfter, _ := json.Marshal(map[string]interface{}{"id": "gt-zzz9", "title": "After"})
+
+	var input []byte
+	for _, rec := range [][]byte{goodBefore, bigRec, polluted, goodAfter} {
+		input = append(input, rec...)
+		input = append(input, '\n')
+	}
+
+	filtered, removed := filterTestPollution(input)
+
+	if removed != 1 {
+		t.Errorf("expected exactly 1 pollution record removed, got %d", removed)
+	}
+	lines := splitNonEmpty(string(filtered))
+	if len(lines) != 3 {
+		t.Fatalf("expected 3 surviving records, got %d (records after the >1MB line silently dropped?)", len(lines))
+	}
+	if lines[0] != string(goodBefore) {
+		t.Errorf("record before the large line not preserved byte-identical:\n got %q\nwant %q", lines[0], string(goodBefore))
+	}
+	if lines[1] != string(bigRec) {
+		t.Errorf("the >1MB record itself not preserved byte-identical (len got %d, want %d)", len(lines[1]), len(bigRec))
+	}
+	if lines[2] != string(goodAfter) {
+		t.Errorf("record AFTER the >1MB line not preserved byte-identical (silent drop regression):\n got %q\nwant %q", lines[2], string(goodAfter))
+	}
+}
+
+// TestFilterTestPollution_Ga10DScaleByteIdentical covers the hq-eokm acceptance
+// criterion: a ga-10d-scale record (>=531,928 bytes — the real
+// game/issues.jsonl line 13 shape) survives filtering byte-identical.
+func TestFilterTestPollution_Ga10DScaleByteIdentical(t *testing.T) {
+	big := ga10DScaleRecord(t)
+	good, _ := json.Marshal(map[string]interface{}{"id": "gt-abc1", "title": "Fix bug"})
+	polluted, _ := json.Marshal(map[string]interface{}{"id": "bd-99", "title": "test thing"})
+
+	var input []byte
+	for _, rec := range [][]byte{good, polluted, big, good} {
+		input = append(input, rec...)
+		input = append(input, '\n')
+	}
+
+	filtered, removed := filterTestPollution(input)
+	if removed != 1 {
+		t.Errorf("expected exactly 1 pollution record removed, got %d", removed)
+	}
+	lines := splitNonEmpty(string(filtered))
+	if len(lines) != 3 {
+		t.Fatalf("expected 3 surviving records, got %d", len(lines))
+	}
+	if lines[1] != string(big) {
+		t.Errorf("ga-10d-scale record not preserved byte-identical (len got %d, want %d)", len(lines[1]), len(big))
+	}
+	if lines[0] != string(good) || lines[2] != string(good) {
+		t.Errorf("surrounding records not preserved byte-identical")
+	}
+}
+
+// TestVerifyNoPollution_LargeLineFullScan pins the hq-eokm regression for
+// verifyNoPollution: the old 1MB-capped scanner stopped at a >1MB line and
+// silently skipped verification of the remainder — pollution records after the
+// large line went undetected (and unlogged).
+func TestVerifyNoPollution_LargeLineFullScan(t *testing.T) {
+	gitRepo := t.TempDir()
+	dbDir := filepath.Join(gitRepo, "testdb")
+	if err := os.MkdirAll(dbDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	bigRec, err := json.Marshal(map[string]interface{}{
+		"id":    "ga-10d",
+		"title": "GTM act-of-record",
+		"notes": strings.Repeat("x", 1200*1024),
+	})
+	if err != nil {
+		t.Fatalf("marshaling large fixture: %v", err)
+	}
+	if len(bigRec) <= 1024*1024 {
+		t.Fatalf("fixture must exceed the old 1MB scanner cap: %d bytes", len(bigRec))
+	}
+	polluted1, _ := json.Marshal(map[string]interface{}{"id": "bd-1", "title": "test thing"})
+	polluted2, _ := json.Marshal(map[string]interface{}{"id": "gt-xyz3", "title": "Test Issue 42"})
+	clean, _ := json.Marshal(map[string]interface{}{"id": "gt-abc1", "title": "Fix bug"})
+
+	var content []byte
+	for _, rec := range [][]byte{bigRec, clean, polluted1, polluted2} {
+		content = append(content, rec...)
+		content = append(content, '\n')
+	}
+	if err := os.WriteFile(filepath.Join(dbDir, "issues.jsonl"), content, 0644); err != nil {
+		t.Fatalf("writing fixture: %v", err)
+	}
+
+	d := &Daemon{logger: log.New(io.Discard, "", 0)}
+	total := d.verifyNoPollution(gitRepo, []string{"testdb"})
+	if total != 2 {
+		t.Errorf("expected BOTH pollution records after the >1MB line to be detected, got %d (silent skip regression)", total)
+	}
+}
+
 func TestSpikeThreshold(t *testing.T) {
 	// nil config → default
 	if got := spikeThreshold(nil); got != defaultSpikeThreshold {
