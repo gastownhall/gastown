@@ -10,12 +10,18 @@ refreshed its session heartbeat while the file store aged past threshold).
 ### 1. Deacon heartbeat file — `<townRoot>/deacon/heartbeat.json`
 
 - **Written by:** `gt deacon heartbeat [action]` and `gt heartbeat` when
-  `GT_ROLE=deacon` → `deacon.Touch()` / `deacon.TouchWithAction()`
-  (`internal/deacon/heartbeat.go`).
+  `GT_ROLE=deacon` → `deacon.TouchWithAction()` (`internal/deacon/heartbeat.go`),
+  with the agent census from `internal/cmd/heartbeat_census.go`.
+- **Census fields (hq-quze):** `healthy_agents` counts Gas Town tmux sessions
+  whose agent process is alive; `unhealthy_agents` counts Gas Town sessions
+  whose agent process is dead (zombies). These used to be hardcoded `0/0`,
+  which made monitoring report "zero healthy agents" during normal operation.
+  Agents expected but absent from tmux entirely are out of scope for this
+  tmux-observable census (the daemon's ensure*Running paths own them).
 - **Read by:** the stuck-agent-dog plugin (parses the JSON `timestamp`, falling
   back to mtime for malformed legacy files, and cross-checks tmux activity
-  before escalating) and the Go daemon (`deacon.ReadHeartbeat`; thresholds 5m
-  stale / 20m very-stale → poke).
+  before escalating), the Go daemon (`deacon.ReadHeartbeat`; thresholds 5m
+  stale / 20m very-stale → poke), and the web dashboard.
 - **Also touches:** the legacy `deacon/.deacon-heartbeat` mtime file for old
   shell scripts.
 
