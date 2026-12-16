@@ -66,6 +66,16 @@ func (r *PrefixRegistry) PrefixForRig(rigName string) string {
 	return DefaultPrefix
 }
 
+// LookupRig returns the beads prefix registered for rigName and whether the
+// rig is known. Unlike PrefixForRig (which falls back to DefaultPrefix — a
+// guess), callers that must NOT act on unknown rigs can distinguish the two.
+func (r *PrefixRegistry) LookupRig(rigName string) (string, bool) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	prefix, ok := r.rigToPrefix[rigName]
+	return prefix, ok
+}
+
 // AllRigs returns a copy of the rig-name → prefix mapping for all registered rigs.
 // Callers can iterate it to find known rig names embedded in session strings.
 func (r *PrefixRegistry) AllRigs() map[string]string {
@@ -195,6 +205,30 @@ func sanitizeTownName(name string) string {
 // Returns DefaultPrefix if the rig is unknown.
 func PrefixFor(rigName string) string {
 	return DefaultRegistry().PrefixForRig(rigName)
+}
+
+// RefinerySessionForRig returns the refinery session name for a REGISTERED
+// rig, or "" when the rig is not in the registry. Callers addressing events
+// or other routable metadata at a rig's refinery must use this (not
+// PrefixFor + RefinerySessionName) so an unknown rig yields "no recipient"
+// (broadcast) instead of a guessed session name — never guess (hq-afj9 rule,
+// hq-drek).
+func RefinerySessionForRig(rigName string) string {
+	prefix, ok := DefaultRegistry().LookupRig(rigName)
+	if !ok {
+		return ""
+	}
+	return RefinerySessionName(prefix)
+}
+
+// WitnessSessionForRig returns the witness session name for a REGISTERED
+// rig, or "" when the rig is not in the registry. See RefinerySessionForRig.
+func WitnessSessionForRig(rigName string) string {
+	prefix, ok := DefaultRegistry().LookupRig(rigName)
+	if !ok {
+		return ""
+	}
+	return WitnessSessionName(prefix)
 }
 
 // BuildPrefixRegistryFromTown reads rigs.json and returns a populated PrefixRegistry.

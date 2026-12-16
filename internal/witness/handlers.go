@@ -337,15 +337,20 @@ func handlePolecatDonePendingMR(bd *BdCli, workDir, rigName string, payload *Pol
 // Refinery to check the merge queue. The channel event unblocks the refinery's
 // await-event loop instantly; the tmux nudge is a belt-and-suspenders fallback
 // for when the refinery is at the Claude prompt rather than in await-event.
+// The event is addressed at the rig's refinery session (hq-drek): inclusive
+// waiters wake on it exactly as before, and strict waiters for that session
+// wake on it specifically. An unregistered rig yields no recipient (broadcast)
+// — never guess (hq-afj9 rule).
 // Errors are non-fatal (Refinery will still pick up work on next patrol cycle).
 func notifyRefineryMergeReady(workDir, rigName string, result *HandlerResult) {
 	townRoot, _ := workspace.Find(workDir)
 	// Emit file-based event so refinery's await-event unblocks instantly.
 	if townRoot != "" {
-		_, _ = channelevents.EmitToTown(townRoot, "refinery", "MERGE_READY", []string{
-			"source=witness",
-			"rig=" + rigName,
-		})
+		_, _ = channelevents.EmitToTownAddressed(townRoot, "refinery", "MERGE_READY",
+			session.RefinerySessionForRig(rigName), []string{
+				"source=witness",
+				"rig=" + rigName,
+			})
 	}
 	if nudgeErr := nudgeRefinery(townRoot, rigName); nudgeErr != nil {
 		if result.Error == nil {
@@ -890,13 +895,17 @@ func notifyMayorSlotOpen(workDir, rigName, polecatName, exitType string) {
 	if exitType != string(ExitTypeCompleted) {
 		decision := slotOpenDecisionForNotify(workDir, townRoot, rigName, polecatName, exitType)
 		if !decision.Reusable {
-			_, _ = channelevents.EmitToTown(townRoot, "mayor", "SLOT_BLOCKED", []string{
-				"source=witness",
-				"rig=" + rigName,
-				"polecat=" + polecatName,
-				"exit=" + exitType,
-				"reason=" + decision.Reason,
-			})
+			// Addressed at the Mayor's session (town-level, unambiguous —
+			// one mayor per machine); inclusive waiters wake as before,
+			// strict waiters for hq-mayor wake specifically (hq-drek).
+			_, _ = channelevents.EmitToTownAddressed(townRoot, "mayor", "SLOT_BLOCKED",
+				session.MayorSessionName(), []string{
+					"source=witness",
+					"rig=" + rigName,
+					"polecat=" + polecatName,
+					"exit=" + exitType,
+					"reason=" + decision.Reason,
+				})
 		}
 		return
 	}
@@ -906,13 +915,14 @@ func notifyMayorSlotOpen(workDir, rigName, polecatName, exitType string) {
 	}
 	decision := slotOpenDecisionForNotify(workDir, townRoot, rigName, polecatName, exitType)
 	if !decision.Reusable {
-		_, _ = channelevents.EmitToTown(townRoot, "mayor", "SLOT_BLOCKED", []string{
-			"source=witness",
-			"rig=" + rigName,
-			"polecat=" + polecatName,
-			"exit=" + exitType,
-			"reason=" + decision.Reason,
-		})
+		_, _ = channelevents.EmitToTownAddressed(townRoot, "mayor", "SLOT_BLOCKED",
+			session.MayorSessionName(), []string{
+				"source=witness",
+				"rig=" + rigName,
+				"polecat=" + polecatName,
+				"exit=" + exitType,
+				"reason=" + decision.Reason,
+			})
 		return
 	}
 	if result, err := runSchedulerForSlotOpen(townRoot); err != nil {
@@ -933,12 +943,14 @@ func notifyMayorSlotOpen(workDir, rigName, polecatName, exitType string) {
 	}
 
 	// Emit SLOT_OPEN channel event so Mayor's await-event unblocks instantly.
-	_, _ = channelevents.EmitToTown(townRoot, "mayor", "SLOT_OPEN", []string{
-		"source=witness",
-		"rig=" + rigName,
-		"polecat=" + polecatName,
-		"exit=" + exitType,
-	})
+	// Addressed at the Mayor's session (town-level, unambiguous; hq-drek).
+	_, _ = channelevents.EmitToTownAddressed(townRoot, "mayor", "SLOT_OPEN",
+		session.MayorSessionName(), []string{
+			"source=witness",
+			"rig=" + rigName,
+			"polecat=" + polecatName,
+			"exit=" + exitType,
+		})
 
 	// Try nudge first — lightweight, no Dolt commit.
 	mayorSession := session.MayorSessionName()
@@ -973,14 +985,16 @@ func schedulerStatusAfterSlot(result slotOpenSchedulerResult) slotOpenSchedulerS
 }
 
 func notifyMayorSchedulerOpen(townRoot, rigName, polecatName, exitType string, status slotOpenSchedulerStatus) {
-	_, _ = channelevents.EmitToTown(townRoot, "mayor", "SCHEDULER_OPEN", []string{
-		"source=witness",
-		"rig=" + rigName,
-		"polecat=" + polecatName,
-		"exit=" + exitType,
-		"capacity_free=" + strconv.Itoa(status.Capacity.Free),
-		"queued_ready=" + strconv.Itoa(status.QueuedReady),
-	})
+	// Addressed at the Mayor's session (town-level, unambiguous; hq-drek).
+	_, _ = channelevents.EmitToTownAddressed(townRoot, "mayor", "SCHEDULER_OPEN",
+		session.MayorSessionName(), []string{
+			"source=witness",
+			"rig=" + rigName,
+			"polecat=" + polecatName,
+			"exit=" + exitType,
+			"capacity_free=" + strconv.Itoa(status.Capacity.Free),
+			"queued_ready=" + strconv.Itoa(status.QueuedReady),
+		})
 
 	mayorSession := session.MayorSessionName()
 	t := tmux.NewTmux()

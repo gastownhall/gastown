@@ -26,6 +26,8 @@ var (
 	awaitEventAgentBead            string
 	awaitEventCleanup              bool
 	awaitEventContextCheckInterval string
+	awaitEventRecipient            string
+	awaitEventRecipientOnly        bool
 )
 
 // validChannelName is a convenience alias for the canonical regex in channelevents.
@@ -59,6 +61,23 @@ Same as await-signal: base * multiplier^idle_cycles, capped at max.
 Idle cycles and backoff-until timestamp tracked on agent bead labels.
 If killed and restarted, backoff resumes from the stored backoff-until.
 
+RECIPIENT ROUTING:
+Event files MAY carry a top-level "recipient" field naming the session the
+event is addressed to (conventionally the recipient's tmux session name,
+matching $GT_SESSION — the same vocabulary as await-signal). await-event
+knows its own identity from --recipient or the pane's GT_SESSION env var:
+
+  - Default (inclusive): wake on broadcast events (no recipient) AND events
+    addressed to this waiter. Files addressed to other sessions are left in
+    place — not consumed, not deleted by --cleanup.
+  - --recipient-only (strict): wake ONLY on events addressed to this waiter;
+    broadcast files are ignored. Requires a recipient identity. This is the
+    orphan-safe mode: a session that cannot identify itself can never match,
+    so it cannot self-wake on channel activity.
+
+Unparseable event files always wake (fail open — a malformed file must never
+freeze the town).
+
 CONTEXT-YIELD:
 When --context-check-interval is set, await-event returns early with reason
 "context-yield" after the specified wall-clock interval, even if no event
@@ -91,17 +110,25 @@ EXAMPLES:
   # Yield every 5m for context check during long idle waits
   gt mol step await-event --channel refinery --agent-bead VAS-refinery \
     --backoff-base 60s --backoff-mult 2 --backoff-max 15m --cleanup \
-    --context-check-interval 5m`,
+    --context-check-interval 5m
+
+  # Recipient-routed wake (identity auto-detected from GT_SESSION in a pane)
+  gt mol step await-event --channel refinery --timeout 10m
+
+  # Explicit recipient, strict mode: only events addressed to this session
+  gt mol step await-event --channel refinery --recipient ga-refinery \
+    --recipient-only --timeout 10m`,
 	RunE: runMoleculeAwaitEvent,
 }
 
 // AwaitEventResult is the result of an await-event operation.
 type AwaitEventResult struct {
-	Reason      string        `json:"reason"`                // "event" or "timeout"
-	Elapsed     time.Duration `json:"elapsed"`               // how long we waited
-	Events      []EventFile   `json:"events,omitempty"`      // event files found
-	IdleCycles  int           `json:"idle_cycles,omitempty"` // current idle cycle count
-	EffortLevel string        `json:"effort_level"`          // "full" or "abbreviated"
+	Reason        string        `json:"reason"`                   // "event" or "timeout"
+	Elapsed       time.Duration `json:"elapsed"`                  // how long we waited
+	Events        []EventFile   `json:"events,omitempty"`         // event files found
+	SkippedEvents int           `json:"skipped_events,omitempty"` // files addressed to other sessions
+	IdleCycles    int           `json:"idle_cycles,omitempty"`    // current idle cycle count
+	EffortLevel   string        `json:"effort_level"`             // "full" or "abbreviated"
 }
 
 // EventFile represents a single event file.
@@ -129,6 +156,10 @@ func init() {
 		"Delete event files after reading them")
 	moleculeAwaitEventCmd.Flags().StringVar(&awaitEventContextCheckInterval, "context-check-interval", "",
 		"Yield after this wall-clock interval so the caller can assess context (e.g., 5m). Returns reason 'context-yield'.")
+	moleculeAwaitEventCmd.Flags().StringVar(&awaitEventRecipient, "recipient", "",
+		"Recipient identity for this waiter (default: $GT_SESSION; empty = broadcast watcher)")
+	moleculeAwaitEventCmd.Flags().BoolVar(&awaitEventRecipientOnly, "recipient-only", false,
+		"Strict mode: wake only on events addressed to this recipient (ignores broadcasts)")
 	moleculeAwaitEventCmd.Flags().BoolVar(&moleculeJSON, "json", false,
 		"Output as JSON")
 	_ = moleculeAwaitEventCmd.MarkFlagRequired("channel")
@@ -140,6 +171,14 @@ func runMoleculeAwaitEvent(cmd *cobra.Command, args []string) error {
 	// Validate channel name (prevent path traversal)
 	if !validChannelName.MatchString(awaitEventChannel) {
 		return fmt.Errorf("invalid channel name %q: must match [a-zA-Z0-9_-]", awaitEventChannel)
+	}
+
+	// Resolve recipient routing for this waiter (flag overrides $GT_SESSION).
+	// Validated first so a misconfigured strict wait fails before any I/O
+	// (same contract as await-signal: strict without identity is rejected).
+	filter, err := newAwaitRecipientFilter(awaitEventRecipient, awaitEventRecipientOnly)
+	if err != nil {
+		return err
 	}
 
 	// Resolve event directory
@@ -222,8 +261,12 @@ func runMoleculeAwaitEvent(cmd *cobra.Command, args []string) error {
 	}
 
 	if !awaitEventQuiet && !moleculeJSON {
-		fmt.Printf("%s Awaiting event on channel %q (timeout: %v, idle: %d)...\n",
-			style.Dim.Render("⏳"), awaitEventChannel, timeout, idleCycles)
+		recipientHint := ""
+		if filter.recipient != "" {
+			recipientHint = fmt.Sprintf(", recipient: %s (%s)", filter.recipient, filter.modeLabel())
+		}
+		fmt.Printf("%s Awaiting event on channel %q (timeout: %v, idle: %d)%s...\n",
+			style.Dim.Render("⏳"), awaitEventChannel, timeout, idleCycles, recipientHint)
 	}
 
 	startTime := time.Now()
@@ -232,7 +275,7 @@ func runMoleculeAwaitEvent(cmd *cobra.Command, args []string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 
-	result, err := waitForEventFiles(ctx, eventDir, contextCheckInterval)
+	result, err := waitForEventFiles(ctx, eventDir, contextCheckInterval, filter)
 	if err != nil {
 		return fmt.Errorf("event watch failed: %w", err)
 	}
@@ -307,9 +350,17 @@ func runMoleculeAwaitEvent(cmd *cobra.Command, args []string) error {
 					}
 				}
 			}
+			if result.SkippedEvents > 0 {
+				fmt.Printf("  %s\n", style.Dim.Render(
+					fmt.Sprintf("(left %d event(s) addressed to other sessions in place)", result.SkippedEvents)))
+			}
 		case "timeout":
 			fmt.Printf("%s Timeout after %v (idle cycle: %d)\n",
 				style.Dim.Render("⏱"), result.Elapsed.Round(time.Millisecond), result.IdleCycles)
+			if result.SkippedEvents > 0 {
+				fmt.Printf("  %s\n", style.Dim.Render(
+					fmt.Sprintf("(%d pending event(s) addressed to other sessions — not for this waiter)", result.SkippedEvents)))
+			}
 		case "context-yield":
 			fmt.Printf("%s Context-check interval reached after %v\n",
 				style.Dim.Render("↺"), result.Elapsed.Round(time.Millisecond))
@@ -373,27 +424,34 @@ func calculateEventTimeout(idleCycles int) (time.Duration, error) {
 // after the given wall-clock duration. This allows the caller (a patrol agent) to
 // assess context usage before re-entering the wait, preventing unbounded context
 // accumulation during long idle periods.
-func waitForEventFiles(ctx context.Context, eventDir string, contextCheckAfter time.Duration) (*AwaitEventResult, error) {
+//
+// filter applies recipient routing (hq-drek): event files addressed to other
+// sessions never wake this waiter and are left in the directory for their
+// recipient (not consumed, not deleted by --cleanup). The zero-value filter
+// is the legacy broadcast watcher (wakes on every file).
+func waitForEventFiles(ctx context.Context, eventDir string, contextCheckAfter time.Duration, filter awaitRecipientFilter) (*AwaitEventResult, error) {
 	// Check for already-pending events
 	events, err := readPendingEvents(eventDir)
 	if err != nil {
 		return nil, err
 	}
-	if len(events) > 0 {
+	matched, skipped := filterEventsByRecipient(events, filter)
+	if len(matched) > 0 {
 		return &AwaitEventResult{
-			Reason: "event",
-			Events: events,
+			Reason:        "event",
+			Events:        matched,
+			SkippedEvents: skipped,
 		}, nil
 	}
 
 	// Calculate remaining timeout from context
 	deadline, ok := ctx.Deadline()
 	if !ok {
-		return &AwaitEventResult{Reason: "timeout"}, nil
+		return &AwaitEventResult{Reason: "timeout", SkippedEvents: skipped}, nil
 	}
 	remaining := time.Until(deadline)
 	if remaining <= 0 {
-		return &AwaitEventResult{Reason: "timeout"}, nil
+		return &AwaitEventResult{Reason: "timeout", SkippedEvents: skipped}, nil
 	}
 
 	// Set up context-yield timer when requested.
@@ -420,24 +478,28 @@ func waitForEventFiles(ctx context.Context, eventDir string, contextCheckAfter t
 			// the wait has already timed out, and reporting timeout is
 			// more useful than hanging indefinitely on the last read.
 			events = readPendingEventsBounded(ctx, eventDir, 500*time.Millisecond)
-			if len(events) > 0 {
+			matched, skipped = filterEventsByRecipient(events, filter)
+			if len(matched) > 0 {
 				return &AwaitEventResult{
-					Reason: "event",
-					Events: events,
+					Reason:        "event",
+					Events:        matched,
+					SkippedEvents: skipped,
 				}, nil
 			}
-			return &AwaitEventResult{Reason: "timeout"}, nil
+			return &AwaitEventResult{Reason: "timeout", SkippedEvents: skipped}, nil
 		case <-contextYieldC:
 			// Context-check interval elapsed. Do a final event check before
 			// yielding — if an event just arrived, return it instead.
 			events = readPendingEventsBounded(ctx, eventDir, 500*time.Millisecond)
-			if len(events) > 0 {
+			matched, skipped = filterEventsByRecipient(events, filter)
+			if len(matched) > 0 {
 				return &AwaitEventResult{
-					Reason: "event",
-					Events: events,
+					Reason:        "event",
+					Events:        matched,
+					SkippedEvents: skipped,
 				}, nil
 			}
-			return &AwaitEventResult{Reason: "context-yield"}, nil
+			return &AwaitEventResult{Reason: "context-yield", SkippedEvents: skipped}, nil
 		case <-ticker.C:
 			// Run readPendingEvents in a goroutine so ctx.Done() can
 			// always interrupt the wait. Without this, a slow/stuck
@@ -463,15 +525,36 @@ func waitForEventFiles(ctx context.Context, eventDir string, contextCheckAfter t
 				if res.err != nil {
 					return nil, res.err
 				}
-				if len(res.events) > 0 {
+				matched, skipped = filterEventsByRecipient(res.events, filter)
+				if len(matched) > 0 {
 					return &AwaitEventResult{
-						Reason: "event",
-						Events: res.events,
+						Reason:        "event",
+						Events:        matched,
+						SkippedEvents: skipped,
 					}, nil
 				}
 			}
 		}
 	}
+}
+
+// filterEventsByRecipient partitions pending event files by recipient routing
+// (hq-drek). It returns the events that should wake this waiter plus the
+// count of files addressed to other sessions (left in the directory for
+// their recipient). The zero-value filter wakes on every file (legacy
+// broadcast behavior), so pre-routing callers are unaffected.
+func filterEventsByRecipient(events []EventFile, filter awaitRecipientFilter) (matched []EventFile, skipped int) {
+	if filter.recipient == "" && !filter.recipientOnly {
+		return events, 0 // no identity, no filtering: legacy broadcast behavior
+	}
+	for _, ef := range events {
+		if filter.wakesOn(string(ef.Content)) {
+			matched = append(matched, ef)
+		} else {
+			skipped++
+		}
+	}
+	return matched, skipped
 }
 
 // readPendingEventsBounded runs readPendingEvents in a goroutine and returns
