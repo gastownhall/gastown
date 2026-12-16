@@ -102,23 +102,21 @@ func (d *Daemon) syncJsonlGitBackup() {
 		gitRepo = filepath.Join(homeDir, ".dolt-archive", "git")
 	}
 
-	// Verify git repo exists.
+	// Verify git repo exists, initializing it when missing. Previously a
+	// missing repo skipped the entire archive step (hq-djyx), so the
+	// JSONL/git backup never ran on hosts without a pre-created archive repo.
 	if _, err := os.Stat(filepath.Join(gitRepo, ".git")); os.IsNotExist(err) {
-		d.logger.Printf("jsonl_git_backup: git repo %s does not exist, skipping", gitRepo)
-		return
+		d.logger.Printf("jsonl_git_backup: git repo %s does not exist, initializing", gitRepo)
+		if err := initGitArchiveRepo(gitRepo); err != nil {
+			d.logger.Printf("jsonl_git_backup: cannot initialize git repo %s, skipping: %v", gitRepo, err)
+			return
+		}
 	}
 
 	// Determine whether to scrub (default true).
 	scrub := true
 	if config.Scrub != nil {
 		scrub = *config.Scrub
-	}
-
-	// Get database list.
-	databases := config.Databases
-	if len(databases) == 0 {
-		d.logger.Printf("jsonl_git_backup: no databases configured, skipping")
-		return
 	}
 
 	// Resolve Dolt data dir for auto-discovery of running server.
@@ -131,6 +129,19 @@ func (d *Daemon) syncJsonlGitBackup() {
 	if _, err := os.Stat(dataDir); os.IsNotExist(err) {
 		d.logger.Printf("jsonl_git_backup: data dir %s does not exist, skipping", dataDir)
 		return
+	}
+
+	// Get database list. When empty, auto-discover from the Dolt server /
+	// data dir (JsonlGitBackupConfig.Databases documents auto-discovery;
+	// previously an empty list skipped the archive step — hq-djyx).
+	databases := config.Databases
+	if len(databases) == 0 {
+		databases = d.discoverJsonlBackupDatabases(dataDir)
+		if len(databases) == 0 {
+			d.logger.Printf("jsonl_git_backup: no databases configured and none discovered, skipping")
+			return
+		}
+		d.logger.Printf("jsonl_git_backup: auto-discovered %d database(s): %s", len(databases), strings.Join(databases, ", "))
 	}
 
 	d.logger.Printf("jsonl_git_backup: exporting %d database(s) to %s (scrub=%v)", len(databases), gitRepo, scrub)
@@ -205,6 +216,154 @@ func (d *Daemon) syncJsonlGitBackup() {
 
 	d.logger.Printf("jsonl_git_backup: exported %d/%d database(s), push=%s", exported, len(databases), pushStatus)
 	mol.closeStep("report")
+}
+
+// initGitArchiveRepo creates the git archive repository at gitRepo (including
+// any missing parent directories). The JSONL backup path requires the repo to
+// exist; initializing it on demand means a fresh host still exercises the
+// archive step instead of skipping the whole backup (hq-djyx). The initial
+// branch is pinned to "main" for determinism with the archive formula.
+func initGitArchiveRepo(gitRepo string) error {
+	if err := os.MkdirAll(gitRepo, 0755); err != nil {
+		return fmt.Errorf("creating archive dir %s: %w", gitRepo, err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), gitCmdTimeout)
+	defer cancel()
+
+	cmd := exec.CommandContext(ctx, "git", "init", "--initial-branch=main", gitRepo)
+	cmd.Env = gitChildEnv()
+	util.SetDetachedProcessGroup(cmd)
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		if errMsg := strings.TrimSpace(stderr.String()); errMsg != "" {
+			return fmt.Errorf("git init %s: %s", gitRepo, errMsg)
+		}
+		return fmt.Errorf("git init %s: %w", gitRepo, err)
+	}
+	return nil
+}
+
+// jsonlSystemDBs are system databases excluded from JSONL archival.
+var jsonlSystemDBs = map[string]bool{
+	"information_schema": true,
+	"mysql":              true,
+	"performance_schema": true,
+	"dolt_cluster":       true,
+}
+
+// isJsonlBackupDBName reports whether a database name is eligible for JSONL
+// archival: a valid name that is neither a system database nor a known
+// test-pollution database.
+func isJsonlBackupDBName(name string) bool {
+	if jsonlSystemDBs[name] || !validDBName.MatchString(name) {
+		return false
+	}
+	for _, prefix := range []string{"testdb_", "beads_t", "beads_pt", "doctest_", "offlinebrew-"} {
+		if strings.HasPrefix(name, prefix) {
+			return false
+		}
+	}
+	return true
+}
+
+// discoverJsonlBackupDatabases returns the databases to archive when the
+// config lists none. It prefers the running Dolt server's SHOW DATABASES
+// (authoritative, per the JsonlGitBackupConfig.Databases contract), falling
+// back to listing the data directory for real Dolt databases. System and
+// test databases are excluded.
+func (d *Daemon) discoverJsonlBackupDatabases(dataDir string) []string {
+	if dbs := d.queryServerDatabases(dataDir); len(dbs) > 0 {
+		return dbs
+	}
+
+	entries, err := os.ReadDir(dataDir)
+	if err != nil {
+		d.logger.Printf("jsonl_git_backup: auto-discover: cannot read data dir %s: %v", dataDir, err)
+		return nil
+	}
+	var out []string
+	for _, entry := range entries {
+		name := entry.Name()
+		if !entry.IsDir() || strings.HasPrefix(name, ".") {
+			continue
+		}
+		// A real Dolt database has a .dolt directory.
+		if _, err := os.Stat(filepath.Join(dataDir, name, ".dolt")); err != nil {
+			continue
+		}
+		if isJsonlBackupDBName(name) {
+			out = append(out, name)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+// queryServerDatabases returns the non-system database names reported by the
+// running Dolt server, or nil when the server is not managed by this daemon
+// or the query fails (caller falls back to data-dir listing).
+func (d *Daemon) queryServerDatabases(dataDir string) []string {
+	if d.doltServer == nil || !d.doltServer.IsEnabled() {
+		return nil
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), jsonlExportTimeout)
+	defer cancel()
+
+	host := "127.0.0.1"
+	port := 3307
+	user := "root"
+	password := ""
+	if d.doltServer.config.Host != "" {
+		host = d.doltServer.config.Host
+	}
+	if d.doltServer.config.Port != 0 {
+		port = d.doltServer.config.Port
+	}
+	if d.doltServer.config.User != "" {
+		user = d.doltServer.config.User
+	}
+	password = d.doltServer.config.Password
+
+	cmd := exec.CommandContext(ctx, "dolt",
+		"--host", host,
+		"--port", strconv.Itoa(port),
+		"--no-tls",
+		"-u", user,
+		"-p", password,
+		"sql", "-r", "json", "-q", "SHOW DATABASES")
+	// Always set cmd.Dir to prevent stray .doltcfg/ creation (GH#2537).
+	cmd.Dir = dataDir
+	util.SetDetachedProcessGroup(cmd)
+
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		d.logger.Printf("jsonl_git_backup: auto-discover: server query failed: %v", err)
+		return nil
+	}
+
+	var result struct {
+		Rows []struct {
+			Database string `json:"Database"`
+		} `json:"rows"`
+	}
+	if err := json.Unmarshal(stdout.Bytes(), &result); err != nil {
+		d.logger.Printf("jsonl_git_backup: auto-discover: parsing server output: %v", err)
+		return nil
+	}
+
+	var out []string
+	for _, row := range result.Rows {
+		if isJsonlBackupDBName(row.Database) {
+			out = append(out, row.Database)
+		}
+	}
+	sort.Strings(out)
+	return out
 }
 
 // supplementalTables lists non-issues tables to include in JSONL backup.

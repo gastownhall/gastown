@@ -550,6 +550,106 @@ func TestParseLineCount(t *testing.T) {
 	}
 }
 
+func TestInitGitArchiveRepo(t *testing.T) {
+	// Nested missing parents must be created; the repo must be a usable git
+	// repository pinned to the main branch (hq-djyx archive-path init).
+	gitRepo := filepath.Join(t.TempDir(), "archive", "git")
+
+	if err := initGitArchiveRepo(gitRepo); err != nil {
+		t.Fatalf("initGitArchiveRepo: %v", err)
+	}
+
+	if _, err := os.Stat(filepath.Join(gitRepo, ".git")); err != nil {
+		t.Fatalf(".git not created in %s: %v", gitRepo, err)
+	}
+
+	// Unborn HEAD resolves to the initial branch via symbolic-ref.
+	out, err := exec.Command("git", "-C", gitRepo, "symbolic-ref", "--short", "HEAD").Output()
+	if err != nil {
+		t.Fatalf("symbolic-ref in initialized repo: %v", err)
+	}
+	if branch := strings.TrimSpace(string(out)); branch != "main" {
+		t.Errorf("initial branch = %q, want main", branch)
+	}
+}
+
+func TestIsJsonlBackupDBName(t *testing.T) {
+	tests := []struct {
+		name string
+		want bool
+	}{
+		{"hq", true},
+		{"game", true},
+		{"beads", true},
+		{"gastown", true},
+		{"information_schema", false},
+		{"mysql", false},
+		{"performance_schema", false},
+		{"dolt_cluster", false},
+		{"testdb_foo", false},
+		{"beads_t123", false},
+		{"beads_pt456", false},
+		{"doctest_foo", false},
+		{"offlinebrew-abc", false},
+		{"bad name", false},
+		{"bad;name", false},
+		{"", false},
+	}
+	for _, tt := range tests {
+		if got := isJsonlBackupDBName(tt.name); got != tt.want {
+			t.Errorf("isJsonlBackupDBName(%q) = %v, want %v", tt.name, got, tt.want)
+		}
+	}
+}
+
+func TestDiscoverJsonlBackupDatabases_DataDirFallback(t *testing.T) {
+	// No dolt server manager configured → fallback to data-dir listing.
+	d := &Daemon{logger: log.New(io.Discard, "", 0)}
+	dataDir := t.TempDir()
+
+	// Real databases (have .dolt).
+	for _, db := range []string{"game", "hq", "beads"} {
+		if err := os.MkdirAll(filepath.Join(dataDir, db, ".dolt"), 0755); err != nil {
+			t.Fatalf("mkdir %s: %v", db, err)
+		}
+	}
+	// Test-pollution database (must be excluded).
+	if err := os.MkdirAll(filepath.Join(dataDir, "testdb_leak", ".dolt"), 0755); err != nil {
+		t.Fatalf("mkdir testdb_leak: %v", err)
+	}
+	// Directory without .dolt (not a real database — must be excluded).
+	if err := os.MkdirAll(filepath.Join(dataDir, "notadb"), 0755); err != nil {
+		t.Fatalf("mkdir notadb: %v", err)
+	}
+	// Hidden directory (must be excluded).
+	if err := os.MkdirAll(filepath.Join(dataDir, ".hidden", ".dolt"), 0755); err != nil {
+		t.Fatalf("mkdir .hidden: %v", err)
+	}
+	// Stray file (must be excluded).
+	if err := os.WriteFile(filepath.Join(dataDir, "config.yaml"), []byte("x"), 0644); err != nil {
+		t.Fatalf("write config.yaml: %v", err)
+	}
+
+	got := d.discoverJsonlBackupDatabases(dataDir)
+	want := []string{"beads", "game", "hq"}
+	if len(got) != len(want) {
+		t.Fatalf("discoverJsonlBackupDatabases = %v, want %v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Errorf("discoverJsonlBackupDatabases[%d] = %q, want %q", i, got[i], want[i])
+		}
+	}
+}
+
+func TestDiscoverJsonlBackupDatabases_MissingDataDir(t *testing.T) {
+	d := &Daemon{logger: log.New(io.Discard, "", 0)}
+	got := d.discoverJsonlBackupDatabases(filepath.Join(t.TempDir(), "nonexistent"))
+	if len(got) != 0 {
+		t.Errorf("discoverJsonlBackupDatabases on missing data dir = %v, want empty", got)
+	}
+}
+
 // --- helpers ---
 
 func splitNonEmpty(s string) []string {
