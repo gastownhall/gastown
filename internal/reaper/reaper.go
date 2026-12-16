@@ -433,6 +433,8 @@ func Scan(db *sql.DB, dbName string, maxAge, purgeAge, mailDeleteAge, staleIssue
 	// AutoClose: agent beads go staleness-silent while their sessions patrol,
 	// so counting them as stale candidates reports closes auto-close must never
 	// make (ga-8v5: live gt:agent bead ga-game-witness counted AND closed).
+	// The 'role_type:' description marker excludes agent identity beads whose
+	// gt:agent label went missing (hq-ulwf: hq-deacon), mirrored from AutoClose.
 	// Status predicate mirrors AutoClose's open-only target (hq-bmbp, mayor
 	// ruling 2026-12-06): hooked/in_progress beads are live work by definition
 	// and auto-close must never close them, so they are not stale candidates —
@@ -447,6 +449,7 @@ func Scan(db *sql.DB, dbName string, maxAge, purgeAge, mailDeleteAge, staleIssue
 			SELECT DISTINCT l.issue_id FROM labels l
 			WHERE l.label IN ('gt:standing-orders', 'gt:keep', 'gt:role', 'gt:rig', 'gt:agent')
 		)
+		AND (` + agentIdentityMarkerWhere + `)
 		AND i.id NOT IN (
 			SELECT DISTINCT d.issue_id FROM dependencies d
 			INNER JOIN issues dep ON d.depends_on_issue_id = dep.id
@@ -964,13 +967,29 @@ func purgeDanglingWispDeps(db *sql.DB, dbName string, dryRun bool) (int, error) 
 	return totalDeleted, nil
 }
 
+// agentIdentityMarkerWhere exempts agent identity beads from staleness
+// auto-close even when the gt:agent label is MISSING (hq-ulwf: hq-deacon lost
+// its label and was stale-auto-closed 2026-12-15T13:25Z while the deacon
+// patrolled; the same 2026-12-08 run also closed hq-dog-alpha and
+// ga-game-crew-main). Every agent identity bead carries a 'role_type: <role>'
+// line in its description — the marker internal/mail/router.go and
+// internal/daemon/lifecycle.go parse — so the marker is a label-independent
+// backstop. Appended to AutoClose's WHERE clause after its Sprintf call and
+// spliced into Scan's stale-candidate count (the predicates must stay
+// mirrored). Keeping the '%' literals out of any Sprintf format string is
+// what makes the single source safe: inlined into a format string they would
+// be parsed as format verbs.
+const agentIdentityMarkerWhere = "i.description IS NULL OR i.description NOT LIKE '%role_type:%'"
+
 // AutoClose closes issues that have been open with no updates past staleAge.
 // Only status 'open' is targeted: hooked/in_progress beads are live work BY
 // DEFINITION (mayor ruling 2026-12-06 21:49Z, hq-bmbp) and are never
 // auto-closed, no matter how quiet they get.
 // Excludes P0/P1 priority, epics, hooked/pinned issues, standing-order and
 // infrastructure/role labels (gt:role, gt:rig, gt:agent — live agent role
-// beads, ga-8v5), and issues with active dependencies.
+// beads, ga-8v5), agent identity beads carrying a 'role_type:' description
+// marker (label-independent backstop, hq-ulwf), and issues with active
+// dependencies.
 func AutoClose(db *sql.DB, dbName string, staleAge time.Duration, dryRun bool) (*AutoCloseResult, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), DefaultQueryTimeout)
 	defer cancel()
@@ -1004,6 +1023,10 @@ func AutoClose(db *sql.DB, dbName string, staleAge time.Duration, dryRun bool) (
 			SELECT DISTINCT l.issue_id FROM `+"`%s`"+`.labels l
 			WHERE l.label IN ('gt:standing-orders', 'gt:keep', 'gt:role', 'gt:rig', 'gt:agent')
 		)
+		// Agent identity beads are exempt even when the gt:agent label is
+		// MISSING (hq-ulwf) — appended below, OUTSIDE this Sprintf format
+		// string, so the marker's percent literals are never parsed as
+		// format verbs. Mirrored in Scan's stale count.
 		AND i.id NOT IN (
 			SELECT DISTINCT d.issue_id FROM `+"`%s`"+`.dependencies d
 			INNER JOIN `+"`%s`"+`.issues dep ON d.depends_on_issue_id = dep.id
@@ -1015,6 +1038,18 @@ func AutoClose(db *sql.DB, dbName string, staleAge time.Duration, dryRun bool) (
 			WHERE d.depends_on_issue_id IS NOT NULL
 			AND blocker.status IN ('open', 'in_progress')
 		)`, dbName, dbName, dbName, dbName, dbName)
+	// Agent identity beads are exempt even when the gt:agent label is
+	// MISSING: hq-deacon lost its label (pre-flatten history, cause unknown)
+	// and was stale-auto-closed 2026-12-15T13:25Z while the deacon patrolled
+	// (hq-ulwf; the same 2026-12-08 run also closed hq-dog-alpha and
+	// ga-game-crew-main). Every agent identity bead carries a 'role_type:
+	// <role>' line in its description — the marker internal/mail/router.go
+	// and internal/daemon/lifecycle.go parse — so the marker is a
+	// label-independent backstop. Appended after Sprintf (not inlined) so
+	// the marker's percent literals are never parsed as format verbs; the
+	// identical fragment is spliced into Scan's stale count so the
+	// predicates stay mirrored.
+	whereClause += "\n\t\tAND (" + agentIdentityMarkerWhere + ")"
 
 	// Two-step SELECT-then-UPDATE to avoid self-referencing subquery in UPDATE,
 	// which is not valid MySQL (Error 1093) and fragile in Dolt (dolthub/dolt#10600).

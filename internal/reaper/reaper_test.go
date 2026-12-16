@@ -583,15 +583,18 @@ func TestAutoCloseNeverClosesInProgressIssues(t *testing.T) {
 	fresh := now.Add(-1 * time.Hour)
 	state := &fakeReaperState{
 		issueRows: map[string]*fakeIssue{
-			"quiet-in-progress":    {id: "quiet-in-progress", title: "live in_progress work", status: "in_progress", priority: 2, issueType: "task", updatedAt: quiet},
-			"quiet-hooked":         {id: "quiet-hooked", title: "hooked live work", status: "hooked", priority: 2, issueType: "task", updatedAt: quiet},
-			"quiet-open":           {id: "quiet-open", title: "stale open issue", status: "open", priority: 2, issueType: "task", updatedAt: quiet},
-			"fresh-open":           {id: "fresh-open", title: "recently updated open", status: "open", priority: 2, issueType: "task", updatedAt: fresh},
-			"p1-quiet-open":        {id: "p1-quiet-open", title: "P1 open issue", status: "open", priority: 1, issueType: "task", updatedAt: quiet},
-			"quiet-epic":           {id: "quiet-epic", title: "epic", status: "open", priority: 2, issueType: "epic", updatedAt: quiet},
-			"quiet-agent-open":     {id: "quiet-agent-open", title: "agent role bead", status: "open", priority: 2, issueType: "task", updatedAt: quiet, labels: []string{"gt:agent"}},
-			"blocked-open":         {id: "blocked-open", title: "depends on live work", status: "open", priority: 2, issueType: "task", updatedAt: quiet},
-			"blocking-in-progress": {id: "blocking-in-progress", title: "blocks live work", status: "open", priority: 2, issueType: "task", updatedAt: quiet},
+			"quiet-in-progress": {id: "quiet-in-progress", title: "live in_progress work", status: "in_progress", priority: 2, issueType: "task", updatedAt: quiet},
+			"quiet-hooked":      {id: "quiet-hooked", title: "hooked live work", status: "hooked", priority: 2, issueType: "task", updatedAt: quiet},
+			"quiet-open":        {id: "quiet-open", title: "stale open issue", status: "open", priority: 2, issueType: "task", updatedAt: quiet},
+			"fresh-open":        {id: "fresh-open", title: "recently updated open", status: "open", priority: 2, issueType: "task", updatedAt: fresh},
+			"p1-quiet-open":     {id: "p1-quiet-open", title: "P1 open issue", status: "open", priority: 1, issueType: "task", updatedAt: quiet},
+			"quiet-epic":        {id: "quiet-epic", title: "epic", status: "open", priority: 2, issueType: "epic", updatedAt: quiet},
+			"quiet-agent-open":  {id: "quiet-agent-open", title: "agent role bead", status: "open", priority: 2, issueType: "task", updatedAt: quiet, labels: []string{"gt:agent"}},
+			// hq-ulwf: agent identity bead whose gt:agent label went MISSING —
+			// the 'role_type:' description marker must still exempt it.
+			"quiet-agent-unlabeled": {id: "quiet-agent-unlabeled", title: "agent identity bead, label lost", status: "open", priority: 2, issueType: "task", updatedAt: quiet, description: "Deacon (daemon beacon) - receives mechanical heartbeats.\n\nrole_type: deacon\nrig: null\nagent_state: idle\n"},
+			"blocked-open":          {id: "blocked-open", title: "depends on live work", status: "open", priority: 2, issueType: "task", updatedAt: quiet},
+			"blocking-in-progress":  {id: "blocking-in-progress", title: "blocks live work", status: "open", priority: 2, issueType: "task", updatedAt: quiet},
 		},
 		deps: []fakeDep{
 			// blocked-open depends on a QUIET in_progress issue: the dep
@@ -654,8 +657,118 @@ func TestAutoCloseNeverClosesInProgressIssues(t *testing.T) {
 		{"p1-quiet-open", "open"},            // P0/P1 excluded
 		{"quiet-epic", "open"},               // epics excluded
 		{"quiet-agent-open", "open"},         // infrastructure labels excluded (ga-8v5)
+		{"quiet-agent-unlabeled", "open"},    // role_type description marker exempts label-less agent beads (hq-ulwf)
 		{"blocked-open", "open"},             // live in_progress dependency protects it
 		{"blocking-in-progress", "open"},     // in_progress issue protects its blocker
+	} {
+		if got := state.issueRows[tc.id].status; got != tc.want {
+			t.Fatalf("%s status = %q, want %q", tc.id, got, tc.want)
+		}
+	}
+}
+
+// TestAutoCloseAgentIdentityDescriptionExclusion pins the hq-ulwf fix: the
+// staleness auto-close must never close agent identity beads even when the
+// gt:agent label is MISSING. hq-deacon lost its gt:agent label (cause
+// unrecoverable — dolt history flattened 2026-12-16) and was stale-auto-
+// closed 2026-12-15T13:25Z while the deacon patrolled; the same 2026-12-08
+// run also closed hq-dog-alpha and ga-game-crew-main. Every agent identity
+// bead carries a 'role_type: <role>' line in its description (the marker
+// internal/mail/router.go and internal/daemon/lifecycle.go parse), so
+// AutoClose's WHERE clause and Scan's mirrored stale count both exempt on
+// that marker.
+func TestAutoCloseAgentIdentityDescriptionExclusion(t *testing.T) {
+	// Source-level pin: both predicates must carry the marker exclusion.
+	data, err := os.ReadFile("reaper.go")
+	if err != nil {
+		t.Fatalf("read reaper.go: %v", err)
+	}
+	source := string(data)
+	scanBody := sourceBetween(t, source, "func Scan(", "func Reap(")
+	autoCloseBody := sourceBetween(t, source, "func AutoClose(", "// batchDeleteRows")
+	for _, body := range []struct {
+		name string
+		text string
+	}{
+		{name: "Scan staleQuery", text: scanBody},
+		{name: "AutoClose whereClause", text: autoCloseBody},
+	} {
+		if !strings.Contains(body.text, "agentIdentityMarkerWhere") {
+			t.Fatalf("%s must splice agentIdentityMarkerWhere to exclude agent identity beads (hq-ulwf)", body.name)
+		}
+	}
+	// The constant itself carries the marker predicate (single source of
+	// truth for both predicates; '%' literals stay out of Sprintf strings).
+	if !strings.Contains(source, `NOT LIKE '%role_type:%'`) {
+		t.Fatal("agentIdentityMarkerWhere must carry the 'role_type:' LIKE marker")
+	}
+
+	// Behavior: the marker exempts label-less agent beads; ordinary stale
+	// work — including prose that mentions role_type WITHOUT the colon —
+	// remains a candidate.
+	now := time.Now().UTC()
+	quiet := now.Add(-48 * time.Hour)
+	state := &fakeReaperState{
+		issueRows: map[string]*fakeIssue{
+			"agent-nolabel": {
+				id: "agent-nolabel", title: "Deacon (daemon beacon)", status: "open",
+				priority: 2, issueType: "task", updatedAt: quiet,
+				description: "Deacon (daemon beacon) - receives mechanical heartbeats.\n\nrole_type: deacon\nrig: null\nagent_state: idle\n",
+			},
+			"agent-labeled": {
+				id: "agent-labeled", title: "Mayor", status: "open",
+				priority: 2, issueType: "task", updatedAt: quiet,
+				labels:      []string{"gt:agent"},
+				description: "Mayor - global coordinator.\n\nrole_type: mayor\n",
+			},
+			"prose-role-type": {
+				id: "prose-role-type", title: "bug report discussing role_type", status: "open",
+				priority: 2, issueType: "task", updatedAt: quiet,
+				description: "Investigate how the role_type field is parsed by monitors. No colon after it here.",
+			},
+			"plain-stale": {
+				id: "plain-stale", title: "ordinary stale issue", status: "open",
+				priority: 2, issueType: "task", updatedAt: quiet,
+				description: "Some old work nobody updated.",
+			},
+		},
+		ops: map[int][]string{},
+	}
+	db := openFakeReaperDB(t, state)
+	t.Cleanup(func() { _ = db.Close() })
+
+	staleAge := 24 * time.Hour
+
+	dry, err := AutoClose(db, "testdb", staleAge, true)
+	if err != nil {
+		t.Fatalf("dry-run AutoClose: %v", err)
+	}
+	if dry.Closed != 2 {
+		t.Fatalf("dry-run Closed = %d, want 2 (prose-role-type + plain-stale)", dry.Closed)
+	}
+
+	// Scan's stale count mirrors the close eligibility (ga-8v5 lesson):
+	// marker-exempt beads are not candidates.
+	scan, err := Scan(db, "testdb", 24*time.Hour, 7*24*time.Hour, 7*24*time.Hour, staleAge)
+	if err != nil {
+		t.Fatalf("Scan: %v", err)
+	}
+	if scan.StaleCandidates != 2 {
+		t.Fatalf("Scan StaleCandidates = %d, want 2 (marker-exempt beads are not candidates)", scan.StaleCandidates)
+	}
+
+	real, err := AutoClose(db, "testdb", staleAge, false)
+	if err != nil {
+		t.Fatalf("AutoClose: %v", err)
+	}
+	if real.Closed != 2 {
+		t.Fatalf("AutoClose Closed = %d, want 2", real.Closed)
+	}
+	for _, tc := range []struct{ id, want string }{
+		{"agent-nolabel", "open"},     // hq-ulwf: label-less agent bead exempted by marker
+		{"agent-labeled", "open"},     // ga-8v5: label exemption still holds
+		{"prose-role-type", "closed"}, // 'role_type' without colon is not the marker
+		{"plain-stale", "closed"},     // ordinary stale work closes
 	} {
 		if got := state.issueRows[tc.id].status; got != tc.want {
 			t.Fatalf("%s status = %q, want %q", tc.id, got, tc.want)
@@ -1012,13 +1125,14 @@ type fakeDep struct {
 
 // fakeIssue models a row of the issues table for AutoClose tests (hq-bmbp).
 type fakeIssue struct {
-	id        string
-	title     string
-	status    string
-	priority  int
-	issueType string
-	updatedAt time.Time
-	labels    []string
+	id          string
+	title       string
+	status      string
+	priority    int
+	issueType   string
+	updatedAt   time.Time
+	labels      []string
+	description string
 }
 
 type fakeReaperState struct {
@@ -1238,6 +1352,8 @@ func (s *fakeReaperState) issueStatusLocked(id string) string {
 // DEFINITION (mayor ruling 2026-12-06) and are never candidates, no matter how
 // quiet. The dependency/blocker exclusions keep ('open', 'in_progress') on the
 // DEPENDED-ON side: a live dependency or blocker protects the candidate.
+// Infrastructure labels (ga-8v5) and 'role_type:'-marked agent identity beads
+// (hq-ulwf, label-independent) are never candidates.
 func (s *fakeReaperState) autoCloseCandidateIDsLocked(cutoff time.Time) []string {
 	var ids []string
 	for id, iss := range s.issueRows {
@@ -1261,6 +1377,12 @@ func (s *fakeReaperState) autoCloseCandidateIDsLocked(cutoff time.Time) []string
 			}
 		}
 		if labelExcluded {
+			continue
+		}
+		// Agent identity beads are exempt via the 'role_type:' description
+		// marker even without the gt:agent label (hq-ulwf: hq-deacon lost
+		// its label and was stale-auto-closed while the deacon patrolled).
+		if strings.Contains(iss.description, "role_type:") {
 			continue
 		}
 		blocked := false
@@ -1546,6 +1668,9 @@ func validateAutoCloseQuery(query string) error {
 		"i.priority > 1",
 		"i.issue_type NOT IN ('epic', 'convoy')",
 		"'gt:standing-orders', 'gt:keep', 'gt:role', 'gt:rig', 'gt:agent'",
+		// hq-ulwf: label-independent agent identity exemption must be in the
+		// rendered query (the fake driver validates the real SQL text).
+		"i.description NOT LIKE '%role_type:%'",
 		"dep.status IN ('open', 'in_progress')",
 		"blocker.status IN ('open', 'in_progress')",
 	}
