@@ -745,6 +745,11 @@ structured data; no need to scrape terminal
   recipient-aware waiters (`gt mol await-signal --recipient` / `$GT_SESSION`,
   optionally `--recipient-only`) can ignore events addressed to other
   sessions. Empty recipient = broadcast (legacy behavior).
+- `internal/cmd/address_session.go` — `resolveAddressToSession()`: the shared
+  agent-address→tmux-session resolver (mayor/deacon/boot/dogs/witness/
+  refinery/crew/polecat forms; "" when unresolvable). Producers
+  (`logFeedToAddress`) use it to address sling/hook/dispatch/mail/escalation
+  events; unresolvable targets fall back to broadcast (hq-afj9).
 - Event types (lines ~36-77): sling, handoff, done, hook, unhook, spawn, kill,
   boot, halt, session_start, session_end, session_death, mass_death,
   patrol_*, merge_*, scheduler_*

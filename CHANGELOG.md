@@ -28,6 +28,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Wake-event producers are recipient-routed** — sling/hook (`gt sling`,
+  `gt hook`, `gt assign`, formula slinging), scheduler dispatch, single-
+  recipient direct mail, and escalation events now carry a `recipient` naming
+  the target's tmux session, resolved by the shared address→session resolver
+  (`resolveAddressToSession` in `internal/cmd/address_session.go`, matching
+  `await-signal`'s `$GT_SESSION` identity vocabulary). Unresolvable targets
+  (town sub-addresses, channels, queues, groups, wildcards, unknown forms)
+  stay broadcast — never guess. Fan-out/queue/channel mail and multi-target
+  escalations remain broadcast by design. This is the producer half of the
+  hq-35mv routing mechanism: inclusive await-signal waiters are unaffected
+  (they wake on broadcasts and self-addressed events); strict
+  `--recipient-only` waiters now stop waking on events meant for other
+  sessions. Consumer (formula) migration to strict awaits is a separate
+  reviewed change. (hq-afj9)
+
 - **Dolt 2.6.0 is now the minimum supported version** (was 2.0.7). `gt install`
   (with beads) and `gt doctor` refuse an older `dolt` binary, naming the
   installed version, the required 2.6.0, and how to upgrade

@@ -165,8 +165,9 @@ func runAssign(_ *cobra.Command, args []string) error {
 	rigBeadsDir := filepath.Join(townRoot, rigName, ".beads")
 	updateAgentHookBead(agentID, beadID, rigBeadsDir, townBeadsDir)
 
-	// Step 4: Log event
-	if err := events.LogFeed(events.TypeHook, agentID, events.HookPayload(beadID)); err != nil {
+	// Step 4: Log event (recipient-routed: addressed to the assigned agent's
+	// session — hq-35mv phase 2, unresolved → broadcast)
+	if err := logFeedToAddress(agentID, events.TypeHook, agentID, events.HookPayload(beadID)); err != nil {
 		fmt.Fprintf(os.Stderr, "%s Warning: failed to log event: %v\n", style.Dim.Render("⚠"), err)
 	}
 

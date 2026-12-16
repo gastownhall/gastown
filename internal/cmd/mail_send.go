@@ -182,7 +182,9 @@ func runMailSend(cmd *cobra.Command, args []string) error {
 		if err := router.Send(msg); err != nil {
 			return fmt.Errorf("sending message: %w", err)
 		}
-		_ = events.LogFeed(events.TypeMail, from, events.MailPayload(to, mailSubject))
+		// Recipient-routed where the raw address resolves to a session (single
+		// direct send — hq-35mv phase 2); anything else stays broadcast.
+		_ = logFeedToAddress(to, events.TypeMail, from, events.MailPayload(to, mailSubject))
 		fmt.Printf("%s Message sent to %s\n", style.Bold.Render("✓"), to)
 		fmt.Printf("  Subject: %s\n", mailSubject)
 		return nil
@@ -239,8 +241,15 @@ func runMailSend(cmd *cobra.Command, args []string) error {
 		}
 	}
 
-	// Log mail event to activity feed
-	_ = events.LogFeed(events.TypeMail, from, events.MailPayload(to, mailSubject))
+	// Log mail event to activity feed. Recipient-routed for single-recipient
+	// direct sends only (hq-35mv phase 2): fan-out / queue / channel mail has
+	// no single intended session and stays broadcast.
+	mailEventPayload := events.MailPayload(to, mailSubject)
+	if len(recipients) == 1 && recipients[0].Type == mail.RecipientAgent {
+		_ = logFeedToAddress(recipients[0].Address, events.TypeMail, from, mailEventPayload)
+	} else {
+		_ = events.LogFeed(events.TypeMail, from, mailEventPayload)
+	}
 
 	fmt.Printf("%s Message sent to %s\n", style.Bold.Render("✓"), to)
 	fmt.Printf("  Subject: %s\n", mailSubject)

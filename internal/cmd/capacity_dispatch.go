@@ -343,7 +343,13 @@ func dispatchScheduledWork(townRoot, actor string, batchOverride int, dryRun boo
 			if b.TargetRig != "" {
 				successfulRigs[b.TargetRig] = true
 			}
-			_ = events.LogFeed(events.TypeSchedulerDispatch, actor,
+			// Recipient-routed (hq-35mv phase 2): address the dispatch event at
+			// the spawned polecat's session; no rig/polecat → broadcast.
+			dispatchRecipient := ""
+			if pc := polecatNames[b.ID]; pc != "" && b.TargetRig != "" {
+				dispatchRecipient = b.TargetRig + "/polecats/" + pc
+			}
+			_ = logFeedToAddress(dispatchRecipient, events.TypeSchedulerDispatch, actor,
 				events.SchedulerDispatchPayload(b.WorkBeadID, b.TargetRig, polecatNames[b.ID]))
 			return nil
 		},

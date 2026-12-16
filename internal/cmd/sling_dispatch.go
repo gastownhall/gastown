@@ -397,8 +397,9 @@ func executeSling(params SlingParams) (*SlingResult, error) {
 
 	fmt.Printf("  %s Work attached to %s\n", style.Bold.Render("✓"), spawnInfo.PolecatName)
 
-	// 8. Log sling event
-	_ = events.LogFeed(events.TypeSling, actor, events.SlingPayload(beadToHook, targetAgent))
+	// 8. Log sling event (recipient-routed: addressed to the hooked target's
+	// session — hq-35mv phase 2; unresolved → broadcast).
+	_ = logFeedToAddress(targetAgent, events.TypeSling, actor, events.SlingPayload(beadToHook, targetAgent))
 
 	// 9. Update agent hook_bead state
 	updateAgentHookBead(targetAgent, beadToHook, hookWorkDir, beadsDir)

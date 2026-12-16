@@ -1053,8 +1053,9 @@ func runSling(cmd *cobra.Command, args []string) (retErr error) {
 
 	fmt.Printf("%s Work attached to hook (status=hooked)\n", style.Bold.Render("✓"))
 
-	// Log sling event to activity feed
-	_ = events.LogFeed(events.TypeSling, actor, events.SlingPayload(beadID, targetAgent))
+	// Log sling event to activity feed (recipient-routed: addressed to the
+	// hooked target's session — hq-35mv phase 2; unresolved → broadcast).
+	_ = logFeedToAddress(targetAgent, events.TypeSling, actor, events.SlingPayload(beadID, targetAgent))
 
 	// Update agent bead's hook_bead field (ZFC: agents track their current work)
 	// Skip if hook was already set atomically during polecat spawn - avoids "agent bead not found"
