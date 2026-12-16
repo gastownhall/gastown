@@ -79,6 +79,19 @@ type Daemon struct {
 	// Note: Only accessed from heartbeat loop goroutine - no sync needed.
 	deaconLastStarted time.Time
 
+	// hq-ek6i pause/resume tracking: a paused Deacon is a valid non-stuck
+	// state (it cannot heartbeat by design), so the watchdog skips it and
+	// treats the paused->resumed transition as a fresh start baseline.
+	// deaconPauseSeen latches that we observed a pause so the transition is
+	// detectable even across ticks; deaconResumeAt anchors the resume grace
+	// window. Both only touched from the heartbeat loop goroutine.
+	deaconPauseSeen bool
+	deaconResumeAt  time.Time
+
+	// hq-ek6i pane-activity sampler state (last observation + freeze count).
+	// Only accessed from heartbeat loop goroutine - no sync needed.
+	deaconPaneSample deaconPaneSample
+
 	// syncFailures tracks consecutive git pull failures per workdir.
 	// Used to escalate logging from WARN to ERROR after repeated failures.
 	// Only accessed from heartbeat loop goroutine - no sync needed.
@@ -1515,6 +1528,15 @@ func (d *Daemon) deaconGracePeriod() time.Duration {
 	return d.loadOperationalConfig().GetDaemonConfig().DeaconGracePeriodD()
 }
 
+// deaconVeryStaleThreshold returns the config-driven heartbeat very-stale
+// threshold (default 20m). Used both as the kill tier boundary and as the
+// hq-ek6i resume grace window length — it is deliberately larger than the
+// patrol backoff-max (15m) so a resumed Deacon has a full wake cycle to land
+// its first heartbeat before staleness actions resume.
+func (d *Daemon) deaconVeryStaleThreshold() time.Duration {
+	return d.loadOperationalConfig().GetDeaconConfig().HeartbeatVeryStaleThresholdD()
+}
+
 // checkDeaconHeartbeat checks if the Deacon is making progress.
 // This is a belt-and-suspenders fallback in case Boot doesn't detect stuck states.
 // Uses the heartbeat file that the Deacon updates on each patrol cycle.
@@ -1530,7 +1552,58 @@ func (d *Daemon) deaconGracePeriod() time.Duration {
 // deaconKillDeferred). Killing a live session abandons its server-side
 // session as an orphan — the hq-ccc ghost-race factory — so a slow (not
 // stuck) Deacon is now tolerated up to a hard cap instead of being killed.
+//
+// hq-ek6i pause-awareness + hang detection: a deliberately paused Deacon
+// (.runtime/deacon/paused.json) is a valid non-stuck state — a paused Deacon
+// cannot heartbeat (gt deacon heartbeat refuses while paused), so heartbeat
+// age is meaningless and every action below must stay dark while paused. The
+// paused->resumed transition opens a resume grace window (one very-stale
+// threshold > patrol backoff-max) so the first post-resume heartbeat is not
+// read as a stuck Deacon. Past that, the kill/nudge decisions consult the
+// pane-activity signal (deacon_stuck.go): an actively-changing pane is a
+// long turn, a frozen pane is a hang.
 func (d *Daemon) checkDeaconHeartbeat() {
+	// hq-ek6i pause-awareness (checked FIRST, before the crash-loop guard):
+	// a paused Deacon is never "stuck", and killing/restarting it does not
+	// clear the pause — the overnight kill-loop (5 kills Dec 15/16, hq-6i6wd)
+	// came from treating the paused Deacon's frozen heartbeat as stuck.
+	paused, pauseState, pauseErr := deacon.IsPaused(d.config.TownRoot)
+	if pauseErr != nil {
+		d.logger.Printf("Deacon pause state unreadable (%v) — proceeding with normal stuck detection", pauseErr)
+	} else if paused {
+		d.deaconPauseSeen = true
+		who, reason := "unknown", ""
+		if pauseState != nil {
+			if pauseState.PausedBy != "" {
+				who = pauseState.PausedBy
+			}
+			reason = pauseState.Reason
+		}
+		d.logger.Printf("Deacon is PAUSED (by %s; reason: %q) — skipping stuck detection; heartbeat staleness is expected while paused (hq-ek6i)", who, reason)
+		return
+	}
+	if d.deaconPauseSeen {
+		// paused -> resumed transition: the Deacon owes no heartbeat until
+		// its next wake cycle completes (await-signal backoff can run up to
+		// 15m). Open the resume grace window; the 07:08:31Z false-positive
+		// kill (hq-ek6i facet b) was exactly a resumed Deacon judged on a
+		// pre-resume heartbeat.
+		d.deaconPauseSeen = false
+		d.deaconResumeAt = time.Now()
+		d.logger.Printf("Deacon RESUMED from pause — resume grace window opened (%s); staleness actions held until a fresh heartbeat lands or the window expires (hq-ek6i)",
+			d.deaconVeryStaleThreshold().Round(time.Minute))
+		return
+	}
+	if !d.deaconResumeAt.IsZero() {
+		if time.Since(d.deaconResumeAt) < d.deaconVeryStaleThreshold() {
+			d.logger.Printf("Deacon resumed %s ago, within resume grace window — skipping stuck detection (hq-ek6i)",
+				time.Since(d.deaconResumeAt).Round(time.Minute))
+			return
+		}
+		d.deaconResumeAt = time.Time{}
+		d.logger.Printf("Deacon resume grace window elapsed without a fresh heartbeat — resuming normal stuck detection")
+	}
+
 	// Respect crash-loop guard: if the restart tracker says Deacon is in a
 	// crash loop, do not kill the session — the guard is deliberately holding
 	// off restarts to break the cycle. (Fixes #2086)
@@ -1601,8 +1674,19 @@ func (d *Daemon) checkDeaconHeartbeat() {
 
 	age := hb.Age()
 
-	// If heartbeat is fresh (< 5 min), nothing to do
-	if hb.IsFresh() {
+	// hq-ek6i (fix direction 3): use the configured thresholds
+	// (operational.deacon.heartbeat_stale_threshold /
+	// heartbeat_very_stale_threshold) instead of the compiled-in constants.
+	// The Deacon's heartbeat write cadence (~6m between wake cycles)
+	// legitimately exceeds the default 5m stale threshold, so every cycle
+	// read "stale" and fired false nudges (facet c); the config lets the
+	// town align thresholds with the actual cadence.
+	deaconCfg := d.loadOperationalConfig().GetDeaconConfig()
+	staleThreshold := deaconCfg.HeartbeatStaleThresholdD()
+	veryStaleThreshold := deaconCfg.HeartbeatVeryStaleThresholdD()
+
+	// If heartbeat is fresh, nothing to do
+	if age < staleThreshold {
 		return
 	}
 
@@ -1622,22 +1706,25 @@ func (d *Daemon) checkDeaconHeartbeat() {
 	}
 
 	// Session exists but heartbeat is stale - Deacon may be stuck.
-	// Two-tier response: nudge for stale (5-20 min), kill and restart
-	// only for very stale (>= 20 min). Kill threshold must be > backoff-max
-	// to avoid false positive kills during legitimate await-signal sleep.
-	if hb.IsVeryStale() {
+	// Two-tier response: nudge for stale (stale..very-stale), kill and restart
+	// only for very stale (>= very-stale threshold). The kill threshold must be
+	// > backoff-max to avoid false positive kills during legitimate await-signal
+	// sleep. Both tiers are config-driven (hq-ek6i fix direction 3).
+	if age >= veryStaleThreshold {
 		// Stuck-agent-dog: kill and restart
 		d.logger.Printf("STUCK DEACON: heartbeat stale for %s, session %s needs restart", age.Round(time.Minute), sessionName)
 		// hq-ccc liveness gate: defer while heartbeat age is within 3x the
 		// very-stale threshold. A mid-turn Deacon under GPU latency, or one in
 		// a long await-signal backoff, legitimately ages past the threshold;
 		// killing it orphans the server-side session (hq-ccc ghost races).
-		if d.deaconKillDeferred(sessionName, age, 3*deacon.HeartbeatVeryStaleThreshold, "heartbeat age", "3x very-stale threshold") {
+		// hq-ek6i: the override at 3x now also consults pane activity — a
+		// frozen pane confirms a hang, an active pane confirms a long turn.
+		if d.deaconKillDeferred(sessionName, age, 3*veryStaleThreshold, "heartbeat age", "3x very-stale threshold") {
 			return
 		}
 		d.restartStuckDeacon(sessionName, fmt.Sprintf("heartbeat stale for %s", age.Round(time.Minute)))
 	} else {
-		// Stale but not very stale (5-20 min) - nudge to wake up (unless idle).
+		// Stale but not very stale - nudge to wake up (unless idle).
 		//
 		// Idle guard: skip nudge if no beads are actively in flight.
 		// This mirrors the Boot idle guard (ensureBootRunning). When the Deacon's
@@ -1650,6 +1737,16 @@ func (d *Daemon) checkDeaconHeartbeat() {
 		// for the same reason (it interrupted the deacon's await-signal backoff).
 		if !d.hasActiveWork() {
 			d.logger.Println("Deacon nudge skipped: no active work in flight, await-signal will fire naturally")
+			return
+		}
+
+		// hq-ek6i facet (c): a Deacon mid-turn on a long patrol turn ages the
+		// heartbeat past the stale threshold while the pane is visibly working
+		// (ga-10d D72: context grew 83.0K->87.3K in 2min). Nudging it injects
+		// HEALTH_CHECK noise into a live turn, so skip the nudge when the pane
+		// is actively changing. A quiet/unknown pane still gets the nudge.
+		if d.probeDeaconPaneActivity(sessionName) == paneVerdictActive {
+			d.logger.Printf("Deacon nudge skipped: pane actively changing — mid-turn, not stuck (hq-ek6i)")
 			return
 		}
 
@@ -1693,13 +1790,40 @@ func (d *Daemon) deaconFrontendAlive(sessionName string) bool {
 // once elapsed exceeds limit the kill proceeds even with a live frontend, so
 // a genuinely hung agent is still recovered and the watchdog remains a
 // safety net, just a slower one.
+//
+// hq-ek6i: at the override boundary the gate now consults the pane-activity
+// signal (deacon_stuck.go) instead of killing on elapsed time alone. A pane
+// that is actively changing is a long turn — defer (the 07:08:31Z false
+// positive killed exactly such a session). A pane frozen across the quorum
+// of consecutive probes is a hang — proceed with the kill (ga-10d D76/D78:
+// the freeness gate deadlocked on a hung-but-alive pane; freeze evidence
+// breaks the deadlock). An unprobeable pane falls back to the pre-hq-ek6i
+// elapsed-time behavior so the safety net never regresses.
 func (d *Daemon) deaconKillDeferred(sessionName string, elapsed, limit time.Duration, elapsedDesc, limitDesc string) bool {
 	if !d.deaconFrontendAlive(sessionName) {
 		return false
 	}
 	if elapsed > limit {
-		d.logger.Printf("Stuck-agent-dog: liveness gate overridden — pane frontend alive but %s %s exceeds %s; proceeding with kill",
-			elapsedDesc, elapsed.Round(time.Minute), limitDesc)
+		switch d.probeDeaconPaneActivity(sessionName) {
+		case paneVerdictActive:
+			d.logger.Printf("Stuck-agent-dog: liveness gate — %s %s exceeds %s BUT pane actively changing (mid-turn); deferring kill (hq-ek6i)",
+				elapsedDesc, elapsed.Round(time.Minute), limitDesc)
+			return true
+		case paneVerdictUnknown:
+			d.logger.Printf("Stuck-agent-dog: liveness gate overridden — pane frontend alive but %s %s exceeds %s and pane activity unprobeable; proceeding with kill",
+				elapsedDesc, elapsed.Round(time.Minute), limitDesc)
+			return false
+		}
+		// Quiet pane: require sustained freeze (quorum of consecutive quiet
+		// probes) before the override kill, so a quiet moment between output
+		// bursts cannot be mistaken for a hang on first sighting.
+		if d.deaconPaneSample.quietCount < deaconKillFreezeQuorum {
+			d.logger.Printf("Stuck-agent-dog: liveness gate — %s %s exceeds %s, pane quiet (%d/%d freeze probes); deferring kill pending freeze confirmation (hq-ek6i)",
+				elapsedDesc, elapsed.Round(time.Minute), limitDesc, d.deaconPaneSample.quietCount, deaconKillFreezeQuorum)
+			return true
+		}
+		d.logger.Printf("Stuck-agent-dog: liveness gate overridden — pane frontend alive but %s %s exceeds %s AND pane frozen across %d consecutive probes; proceeding with kill (hq-ek6i)",
+			elapsedDesc, elapsed.Round(time.Minute), limitDesc, d.deaconPaneSample.quietCount)
 		return false
 	}
 	d.logger.Printf("Stuck-agent-dog: liveness gate — pane frontend alive, %s %s within %s; deferring kill to avoid orphaning the server-side session (hq-ccc)",
@@ -1855,6 +1979,27 @@ func (d *Daemon) restartStuckDeacon(sessionName, reason string) {
 			d.logger.Printf("Stuck-agent-dog: Deacon restart in backoff, %s remaining", remaining.Round(time.Second))
 			return
 		}
+	}
+
+	// hq-ek6i pause-awareness (defense in depth): checkDeaconHeartbeat already
+	// returns early while the Deacon is paused, so this guard should be
+	// unreachable from the normal path — but a kill here would not clear the
+	// pause and would only churn (the overnight kill-loop, hq-6i6wd). If any
+	// future caller reaches a restart with a paused Deacon, refuse and record
+	// the pause so the restart tracker does not burn crash-loop budget.
+	if paused, state, err := deacon.IsPaused(d.config.TownRoot); err == nil && paused {
+		reasonNote := ""
+		if state != nil {
+			reasonNote = state.Reason
+		}
+		d.logger.Printf("Stuck-agent-dog: Deacon is PAUSED (reason: %q) — refusing kill/restart; a paused Deacon is not stuck (hq-ek6i). Original reason: %s", reasonNote, reason)
+		if d.restartTracker != nil {
+			d.restartTracker.RecordPause(agentID)
+			if err := d.restartTracker.Save(); err != nil {
+				d.logger.Printf("Warning: failed to save restart state: %v", err)
+			}
+		}
+		return
 	}
 
 	// Distinguish a usage-limit pause from a true crash. If Claude is sitting
