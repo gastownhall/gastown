@@ -31,7 +31,7 @@ func stubBdEnv(t *testing.T) (logPath string) {
 	}
 	script := "#!/bin/sh\n" +
 		"LOG=\"" + logPath + "\"\n" +
-		"echo \"CALL: $*\" >> \"$LOG\"\n" +
+		"echo \"CALL: $* [BEADS_DIR=$BEADS_DIR]\" >> \"$LOG\"\n" +
 		"cmd=\"\"\n" +
 		"for a in \"$@\"; do\n" +
 		"  case \"$a\" in -*) ;; *) cmd=\"$a\"; break ;; esac\n" +
@@ -273,7 +273,7 @@ func TestCreateWakeStatusBead_CarriesCrossRowReference(t *testing.T) {
 		ResumerTime:      "2026-12-17T23:00:00Z",
 		ResumerMechanism: "gt sling re-dispatch",
 	}
-	created, err := createWakeStatusBead(b, item, fields, "turn ended mid-plan")
+	created, err := createWakeStatusBead(townRoot, b, item, fields, "turn ended mid-plan")
 	if err != nil {
 		t.Fatalf("createWakeStatusBead: %v", err)
 	}
@@ -350,5 +350,53 @@ func TestListDeadlineBearingAllStores_DedupesAcrossStores(t *testing.T) {
 	}
 	if len(rows) != 1 || rows[0].ID != "ga-dl-1" {
 		t.Fatalf("expected exactly one deduped row, got %d: %+v", len(rows), rows)
+	}
+}
+
+func TestCreateWakeStatusBead_CreatesInItemStore(t *testing.T) {
+	log := stubBdEnv(t)
+	townRoot := t.TempDir()
+	townBeads := filepath.Join(townRoot, ".beads")
+	rigBeads := filepath.Join(townRoot, "gamerig", ".beads")
+	if err := os.MkdirAll(townBeads, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(rigBeads, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	routes := "{\"prefix\":\"ga-\",\"path\":\"gamerig\"}\n"
+	if err := os.WriteFile(filepath.Join(townBeads, "routes.jsonl"), []byte(routes), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	b := beads.New(townRoot)
+	item := &beads.Issue{ID: "ga-dl-9", Title: "deadline work"}
+	fields := &beads.WakeFields{
+		ResumerAgent:     "deacon",
+		ResumerTime:      "2026-12-17T23:00:00Z",
+		ResumerMechanism: "gt sling re-dispatch",
+	}
+	created, err := createWakeStatusBead(townRoot, b, item, fields, "")
+	if err != nil {
+		t.Fatalf("createWakeStatusBead: %v", err)
+	}
+	if created == nil {
+		t.Fatal("nil created bead")
+	}
+	// The status bead must be created in the ITEM's store (gamerig), not the
+	// town store — the per-rig wake-gap audit cannot see cross-store rows.
+	// (The [BEADS_DIR=...] marker trails the whole call line, which spans
+	// multiple lines because the description contains newlines.)
+	logData := readLog(t, log)
+	foundCreateInItemStore := false
+	for _, chunk := range strings.Split(logData, "CALL: ") {
+		if strings.Contains(chunk, "create --json") &&
+			strings.Contains(chunk, "BEADS_DIR="+rigBeads+"]") {
+			foundCreateInItemStore = true
+			break
+		}
+	}
+	if !foundCreateInItemStore {
+		t.Errorf("status bead not created in item store %s:\n%s", rigBeads, logData)
 	}
 }

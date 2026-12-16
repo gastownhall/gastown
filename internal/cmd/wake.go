@@ -158,7 +158,7 @@ func runWake(cmd *cobra.Command, args []string) error {
 			}
 		}
 		if !reuse {
-			created, err := createWakeStatusBead(b, item, &fields, strings.TrimSpace(wakeNote))
+			created, err := createWakeStatusBead(townRoot, b, item, &fields, strings.TrimSpace(wakeNote))
 			if err != nil {
 				return fmt.Errorf("posting status bead: %w", err)
 			}
@@ -197,7 +197,18 @@ func runWake(cmd *cobra.Command, args []string) error {
 // deadline-bearing item, the registered resumer triple, and the agent's
 // status note. The assignee is the resumer — a named bead row with a
 // processor field (spec R4 registered wake form 1).
-func createWakeStatusBead(b *beads.Beads, item *beads.Issue, fields *beads.WakeFields, note string) (*beads.Issue, error) {
+//
+// The status bead is created in the SAME store as the item: the wake-gap
+// audit runs per-rig, and a cross-store wake row would be invisible to the
+// item's rig audit (L2 cross-row matching is store-local).
+func createWakeStatusBead(townRoot string, b *beads.Beads, item *beads.Issue, fields *beads.WakeFields, note string) (*beads.Issue, error) {
+	// Resolve the item's owning store from its ID prefix and create there.
+	itemStore := beads.ResolveBeadsDirForID(beads.GetTownBeadsPath(townRoot), item.ID)
+	sb := b
+	if itemStore != "" && itemStore != beads.GetTownBeadsPath(townRoot) {
+		sb = beads.NewWithBeadsDir(townRoot, itemStore)
+	}
+
 	title := "WAKE: " + item.Title
 	if len(title) > 120 {
 		title = title[:117] + "..."
@@ -212,7 +223,7 @@ func createWakeStatusBead(b *beads.Beads, item *beads.Issue, fields *beads.WakeF
 	if note != "" {
 		desc.WriteString("\nStatus note: " + note + "\n")
 	}
-	created, err := b.Create(beads.CreateOptions{
+	created, err := sb.Create(beads.CreateOptions{
 		Title:       title,
 		Description: desc.String(),
 	})
@@ -223,7 +234,7 @@ func createWakeStatusBead(b *beads.Beads, item *beads.Issue, fields *beads.WakeF
 	// processor field — spec R4 registered wake form 1). CreateOptions has
 	// no assignee slot, so assign in a follow-up update (best-effort: a
 	// wake row without an assignee still carries the wake-for reference).
-	if err := b.Update(created.ID, beads.UpdateOptions{Assignee: &fields.ResumerAgent}); err != nil {
+	if err := sb.Update(created.ID, beads.UpdateOptions{Assignee: &fields.ResumerAgent}); err != nil {
 		fmt.Fprintf(os.Stderr, "warning: could not assign status bead %s to resumer: %v\n", created.ID, err)
 	}
 	return created, nil
