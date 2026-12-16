@@ -616,3 +616,72 @@ func checkGateOpensFormula(t *testing.T, fileName string, mutationSteps []string
 		}
 	}
 }
+
+// TestStrictRecipientAwaitWiring verifies the strict recipient-routed await
+// (hq-pp33, phase 3 of events recipient routing) is wired into the patrol
+// formulas that loop on await-signal:
+//
+//   - mol-deacon-patrol and mol-witness-patrol: the loop-or-exit step's
+//     await-signal command must carry --recipient-only, so pane-bound
+//     patrols wake only on events addressed to their session and paneless
+//     orphans (no $GT_SESSION) can never self-wake on the shared broadcast
+//     (hq-lokp candidate 2 fan-out root).
+//
+// Audit note (not pinned as absence): mol-dog-reaper is timer-dispatched
+// one-shot with no await loop, and mol-refinery-patrol wakes via the
+// file-based await-event channel (a separate mechanism, recipient support
+// tracked separately) — neither runs await-signal.
+//
+// Regression class: embedded→town formula syncs can wipe edits (hq-b3kr),
+// and the strict flag can be silently dropped from the command line.
+func TestStrictRecipientAwaitWiring(t *testing.T) {
+	strictFormulas := []string{
+		"mol-deacon-patrol.formula.toml",
+		"mol-witness-patrol.formula.toml",
+	}
+
+	for _, fileName := range strictFormulas {
+		t.Run(fileName, func(t *testing.T) {
+			content, err := formulasFS.ReadFile("formulas/" + fileName)
+			if err != nil {
+				t.Fatalf("reading %s: %v", fileName, err)
+			}
+			f, err := Parse(content)
+			if err != nil {
+				t.Fatalf("parsing %s: %v", fileName, err)
+			}
+
+			var loopDesc string
+			for _, step := range f.Steps {
+				if step.ID == "loop-or-exit" {
+					loopDesc = step.Description
+					break
+				}
+			}
+			if loopDesc == "" {
+				t.Fatalf("%s: loop-or-exit step not found", fileName)
+			}
+
+			awaitIdx := strings.Index(loopDesc, "gt mol step await-signal")
+			if awaitIdx == -1 {
+				t.Fatalf("%s: loop-or-exit step missing \"gt mol step await-signal\" (hq-pp33)", fileName)
+			}
+			// The await command (up to the closing code fence) must be strict.
+			cmdEnd := strings.Index(loopDesc[awaitIdx:], "\n```")
+			if cmdEnd == -1 {
+				t.Fatalf("%s: await-signal command block not terminated (hq-pp33)", fileName)
+			}
+			cmdBlock := loopDesc[awaitIdx : awaitIdx+cmdEnd]
+			if !strings.Contains(cmdBlock, "--recipient-only") {
+				t.Errorf("%s: loop-or-exit await-signal must run --recipient-only (strict recipient routing, hq-pp33)\n"+
+					"Paneless orphans must never self-wake on the shared broadcast; a session\n"+
+					"without $GT_SESSION cannot run strict mode at all.", fileName)
+			}
+			// Backoff parameters must survive the strict migration (regression
+			// guard for the tight-loop bug class, gt-tjm9q/gt-0hzeo).
+			if !strings.Contains(cmdBlock, "--backoff-base") {
+				t.Errorf("%s: await-signal must keep --backoff-base (hq-pp33 migration must not drop backoff)", fileName)
+			}
+		})
+	}
+}
