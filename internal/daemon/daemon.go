@@ -1473,22 +1473,67 @@ func (d *Daemon) runDegradedBootTriage(b *boot.Boot) {
 	}
 }
 
+// deaconCrashLoopGuardActive reports whether the restart tracker's crash-loop
+// guard should currently block deacon restart/kill actions.
+//
+// hq-2tkg: before honoring the guard it attempts to auto-clear stale expired
+// backoff state. Once backoff_until has passed, a crash-loop flag is cleared
+// when the Deacon is observed healthy (fresh heartbeat or live pane frontend —
+// the flag is then stale, typically left by a false-positive stuck kill), or
+// unconditionally once the flag ages past CrashLoopTTL (bounded hold so the
+// safety net re-engages for genuinely dead agents). Evidence for the fix
+// (2026-12-16 overnight): the deacon's flag held for 8+ hours after
+// backoff_until expired while the deacon was alive and healthy — the guard
+// skipped every restart AND the heartbeat kill check, disabling the
+// auto-restart safety net until a human ran 'gt daemon clear-backoff'.
+func (d *Daemon) deaconCrashLoopGuardActive() bool {
+	if d.restartTracker == nil {
+		return false
+	}
+	if !d.restartTracker.IsInCrashLoop("deacon") {
+		return false
+	}
+	cleared, reason := d.restartTracker.AutoClearExpiredCrashLoop("deacon", d.deaconObservedHealthy(), time.Now())
+	if !cleared {
+		return true
+	}
+	if err := d.restartTracker.Save(); err != nil {
+		d.logger.Printf("Warning: failed to save restart state after crash-loop auto-clear: %v", err)
+	}
+	d.logger.Printf("Auto-cleared expired crash-loop backoff for deacon (%s) — restart safety net re-enabled (hq-2tkg)", reason)
+	return false
+}
+
+// deaconObservedHealthy reports whether the Deacon shows liveness for the
+// hq-2tkg crash-loop auto-clear: a heartbeat fresh within the configured
+// stale threshold, or a live pane frontend process. Both signals are
+// read-only; an unprobeable state reads unhealthy and the flag holds until
+// the CrashLoopTTL backstop clears it.
+func (d *Daemon) deaconObservedHealthy() bool {
+	hb := deacon.ReadHeartbeat(d.config.TownRoot)
+	if hb != nil && hb.Age() < d.loadOperationalConfig().GetDeaconConfig().HeartbeatStaleThresholdD() {
+		return true
+	}
+	return d.deaconFrontendAlive(d.getDeaconSessionName())
+}
+
 // ensureDeaconRunning ensures the Deacon is running.
 // Uses deacon.Manager for consistent startup behavior (WaitForShellReady, GUPP, etc.).
 func (d *Daemon) ensureDeaconRunning() {
 	const agentID = "deacon"
 
-	// Check restart tracker for backoff/crash loop
-	if d.restartTracker != nil {
-		if d.restartTracker.IsInCrashLoop(agentID) {
-			d.logger.Printf("Deacon is in crash loop, skipping restart (use 'gt daemon clear-backoff deacon' to reset)")
-			return
-		}
-		if !d.restartTracker.CanRestart(agentID) {
-			remaining := d.restartTracker.GetBackoffRemaining(agentID)
-			d.logger.Printf("Deacon restart in backoff, %s remaining", remaining.Round(time.Second))
-			return
-		}
+	// Check restart tracker for backoff/crash loop.
+	// hq-2tkg: deaconCrashLoopGuardActive first auto-clears stale expired
+	// backoff state (healthy-observed or TTL-aged), so an expired backoff can
+	// never disable the auto-restart safety net indefinitely.
+	if d.deaconCrashLoopGuardActive() {
+		d.logger.Printf("Deacon is in crash loop, skipping restart (use 'gt daemon clear-backoff deacon' to reset)")
+		return
+	}
+	if d.restartTracker != nil && !d.restartTracker.CanRestart(agentID) {
+		remaining := d.restartTracker.GetBackoffRemaining(agentID)
+		d.logger.Printf("Deacon restart in backoff, %s remaining", remaining.Round(time.Second))
+		return
 	}
 
 	mgr := deacon.NewManager(d.config.TownRoot)
@@ -1607,7 +1652,9 @@ func (d *Daemon) checkDeaconHeartbeat() {
 	// Respect crash-loop guard: if the restart tracker says Deacon is in a
 	// crash loop, do not kill the session — the guard is deliberately holding
 	// off restarts to break the cycle. (Fixes #2086)
-	if d.restartTracker != nil && d.restartTracker.IsInCrashLoop("deacon") {
+	// hq-2tkg: the guard first auto-clears expired/stale backoff state, so a
+	// stale flag cannot disable the kill check indefinitely.
+	if d.deaconCrashLoopGuardActive() {
 		d.logger.Printf("Deacon is in crash-loop state, skipping heartbeat kill check")
 		return
 	}
@@ -1967,18 +2014,18 @@ func (d *Daemon) reapDeaconPredecessorRecord(rec orphanreap.Record) {
 func (d *Daemon) restartStuckDeacon(sessionName, reason string) {
 	const agentID = "deacon"
 
-	// Check restart tracker before acting
-	if d.restartTracker != nil {
-		if d.restartTracker.IsInCrashLoop(agentID) {
-			d.logger.Printf("Stuck-agent-dog: Deacon in crash loop, not restarting (use 'gt daemon clear-backoff deacon')")
-			d.notifySlack("admin", "critical", fmt.Sprintf("Deacon crash loop detected — manual intervention required. Reason: %s", reason))
-			return
-		}
-		if !d.restartTracker.CanRestart(agentID) {
-			remaining := d.restartTracker.GetBackoffRemaining(agentID)
-			d.logger.Printf("Stuck-agent-dog: Deacon restart in backoff, %s remaining", remaining.Round(time.Second))
-			return
-		}
+	// Check restart tracker before acting.
+	// hq-2tkg: the crash-loop guard auto-clears expired/stale backoff state
+	// first, so a stale flag cannot block the restart indefinitely.
+	if d.deaconCrashLoopGuardActive() {
+		d.logger.Printf("Stuck-agent-dog: Deacon in crash loop, not restarting (use 'gt daemon clear-backoff deacon')")
+		d.notifySlack("admin", "critical", fmt.Sprintf("Deacon crash loop detected — manual intervention required. Reason: %s", reason))
+		return
+	}
+	if d.restartTracker != nil && !d.restartTracker.CanRestart(agentID) {
+		remaining := d.restartTracker.GetBackoffRemaining(agentID)
+		d.logger.Printf("Stuck-agent-dog: Deacon restart in backoff, %s remaining", remaining.Round(time.Second))
+		return
 	}
 
 	// hq-ek6i pause-awareness (defense in depth): checkDeaconHeartbeat already
