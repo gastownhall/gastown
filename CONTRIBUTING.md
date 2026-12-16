@@ -196,6 +196,37 @@ For packages with many Dolt-dependent tests, prefer adding
 `testutil.EnsureDoltContainerForTestMain()` in a `TestMain` function so all
 tests in the package share a single container.
 
+### Isolation Rules for Live-Container Runs
+
+Test suites must never touch the environment they run on. On 2026-12-16 a
+`go test` run inside a live Gas Town container orphaned ~800 test processes
+(27.5GB RSS, cgroup pinned at 99.75%, OOM kills) and left hundreds of
+`/tmp` test dirs behind. The rules below keep suites safe to run anywhere,
+including production containers:
+
+1. **Never spawn the test binary.** Under `go test`, `os.Executable()` is the
+   `<pkg>.test` binary. Executing it with subcommand args does not dispatch
+   the subcommand — the testing framework ignores positional args and re-runs
+   the whole suite — and detached copies compound into a fork bomb.
+   `nudge.StartPoller` refuses this (`ErrSpawnRefusedTestBinary`); any new
+   self-spawn site must resolve a real binary (PATH lookup or injected path)
+   and guard against test-binary execution. The `internal/web` API handlers
+   document the established pattern.
+2. **No live-pane side effects.** tmux-touching tests must isolate: set a
+   package-specific socket in `TestMain` (`tmux.SetDefaultSocket`) or put a
+   fake `tmux` on `PATH`. Never probe, nudge, or kill a live agent session.
+3. **No shared-repo git mutation.** Git tests operate on `t.TempDir()` bare
+   repos and clones. Never fetch, pull, commit, or push against a
+   user-visible or shared repository.
+4. **Temp dirs clean up on exit.** Prefer `t.TempDir()` (auto-cleaned) or
+   `t.Cleanup(func() { _ = os.RemoveAll(dir) })`. Killed runs leak them:
+   reap leftovers (stray `/tmp` test dirs, orphaned `<pkg>.test` processes)
+   before ending a session that ran tests in the background.
+5. **Bound backgrounded runs.** A backgrounded test run must carry resource
+   caps (`-timeout`, process/memory limits where available) and be reaped
+   when the session ends. Unbounded `go test &` against a live container is
+   how the 2026-12-16 fork bomb survived its parent.
+
 ## Releasing
 
 Releases are cut from tags of the form `vX.Y.Z`. See [RELEASING.md](RELEASING.md)
