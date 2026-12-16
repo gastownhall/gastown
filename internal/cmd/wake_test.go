@@ -291,3 +291,64 @@ func TestCreateWakeStatusBead_CarriesCrossRowReference(t *testing.T) {
 		t.Errorf("status bead assignee must be the resumer:\n%s", logData)
 	}
 }
+func TestRoutedBeadsDirs_Enumerates(t *testing.T) {
+	townRoot := t.TempDir()
+	if got := beads.RoutedBeadsDirs(""); got != nil {
+		t.Errorf("empty townRoot should yield nil, got %v", got)
+	}
+	// No routes file: town store only.
+	townBeads := filepath.Join(townRoot, ".beads")
+	if err := os.MkdirAll(townBeads, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	got := beads.RoutedBeadsDirs(townRoot)
+	if len(got) != 1 || got[0] != townBeads {
+		t.Fatalf("expected [town], got %v", got)
+	}
+	// Routes: one existing rig store, one missing, one duplicate-of-town.
+	rigA := filepath.Join(townRoot, "riga")
+	if err := os.MkdirAll(filepath.Join(rigA, ".beads"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	routes := "{\"prefix\":\"hq-\",\"path\":\".\"}\n" +
+		"{\"prefix\":\"ra-\",\"path\":\"riga\"}\n" +
+		"{\"prefix\":\"rx-\",\"path\":\"rigx\"}\n"
+	if err := os.WriteFile(filepath.Join(townBeads, "routes.jsonl"), []byte(routes), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	got = beads.RoutedBeadsDirs(townRoot)
+	if len(got) != 2 {
+		t.Fatalf("expected [town, riga] (rigx missing), got %v", got)
+	}
+	if got[0] != townBeads || got[1] != filepath.Join(rigA, ".beads") {
+		t.Fatalf("unexpected order/content: %v", got)
+	}
+}
+
+func TestListDeadlineBearingAllStores_DedupesAcrossStores(t *testing.T) {
+	stubBdEnv(t)
+	townRoot := t.TempDir()
+	townBeads := filepath.Join(townRoot, ".beads")
+	rigBeads := filepath.Join(townRoot, "gamerig", ".beads")
+	if err := os.MkdirAll(townBeads, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(rigBeads, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	routes := "{\"prefix\":\"ga-\",\"path\":\"gamerig\"}\n"
+	if err := os.WriteFile(filepath.Join(townBeads, "routes.jsonl"), []byte(routes), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// The stub returns the same fixture for every store query; the census
+	// must dedupe rows by ID across stores.
+	writeFixture(t, fixturePath(t, "list.json"), deadlineRowJSON)
+
+	rows, err := beads.ListDeadlineBearingByAssigneeAllStores(townRoot, "deacon/dogs/alpha")
+	if err != nil {
+		t.Fatalf("all-stores census: %v", err)
+	}
+	if len(rows) != 1 || rows[0].ID != "ga-dl-1" {
+		t.Fatalf("expected exactly one deduped row, got %d: %+v", len(rows), rows)
+	}
+}

@@ -25,7 +25,10 @@ package beads
 
 import (
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
+	"sync"
 )
 
 // WakeFields holds the wake/resume convention fields for a bead row.
@@ -314,6 +317,85 @@ func (b *Beads) ListDeadlineBearingByAssignee(assignee string) ([]*Issue, error)
 			continue
 		}
 		out = append(out, issue)
+	}
+	return out, nil
+}
+
+// RoutedBeadsDirs returns the beads stores to scan for an agent's work:
+// the town store (townRoot/.beads, always present in the list — bd errors
+// on a missing store are swallowed by callers as best-effort) plus every
+// routed rig store named in routes.jsonl that exists on disk. Read-only
+// enumeration; store order is deterministic (town first, routes order).
+func RoutedBeadsDirs(townRoot string) []string {
+	if townRoot == "" {
+		return nil
+	}
+	townBeadsDir := filepath.Join(townRoot, ".beads")
+	dirs := []string{townBeadsDir}
+	routes, err := LoadRoutes(townBeadsDir)
+	if err != nil || len(routes) == 0 {
+		return dirs
+	}
+	seen := map[string]bool{townBeadsDir: true}
+	for _, r := range routes {
+		if r.Path == "." {
+			continue // town-level, already covered
+		}
+		rigDir := filepath.Join(townRoot, r.Path)
+		bd := ResolveBeadsDir(rigDir)
+		if bd == "" || seen[bd] {
+			continue
+		}
+		if info, err := os.Stat(bd); err != nil || !info.IsDir() {
+			continue // routed store not on disk — nothing to scan
+		}
+		seen[bd] = true
+		dirs = append(dirs, bd)
+	}
+	return dirs
+}
+
+// ListDeadlineBearingByAssigneeAllStores returns deadline-bearing live
+// issues assigned to assignee across EVERY beads store of the town (town
+// store + routed rig stores), deduplicated by ID. An agent's deadline-
+// bearing work can live in any rig store (a dog dispatched cross-rig has
+// work in the target rig's store, e.g. ga-* beads; bd list is store-local,
+// so each store must be queried). Stores are queried in parallel; store
+// errors are skipped (best-effort census, never a hard failure).
+func ListDeadlineBearingByAssigneeAllStores(townRoot, assignee string) ([]*Issue, error) {
+	if townRoot == "" || assignee == "" {
+		return nil, nil
+	}
+	stores := RoutedBeadsDirs(townRoot)
+	type result struct {
+		issues []*Issue
+	}
+	results := make([]result, len(stores))
+	var wg sync.WaitGroup
+	for i, store := range stores {
+		wg.Add(1)
+		go func(idx int, beadsDir string) {
+			defer wg.Done()
+			b := NewWithBeadsDir(townRoot, beadsDir)
+			issues, err := b.ListDeadlineBearingByAssignee(assignee)
+			if err != nil {
+				return // best-effort: one unreadable store never fails the census
+			}
+			results[idx].issues = issues
+		}(i, store)
+	}
+	wg.Wait()
+
+	seen := map[string]bool{}
+	var out []*Issue
+	for _, res := range results {
+		for _, issue := range res.issues {
+			if seen[issue.ID] {
+				continue
+			}
+			seen[issue.ID] = true
+			out = append(out, issue)
+		}
 	}
 	return out, nil
 }

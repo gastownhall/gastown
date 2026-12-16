@@ -245,8 +245,12 @@ func registerKilledTurnResume(townRoot, killedAgent, resumerAgent string) []stri
 	if resumerAgent == "" {
 		resumerAgent = "deacon"
 	}
+	// b stays town-rooted; Update routes by bead-ID prefix to the owning
+	// store (forIssueID), so cross-store rows write correctly.
 	b := beads.New(townRoot)
-	// Identity drift tolerance: query the killed agent's address and its
+	// Cross-store census: the killed agent's deadline-bearing work can live
+	// in any rig store (a dog dispatched cross-rig has work in the target
+	// rig's store). Identity drift tolerance: query the address and its
 	// trailing-slash-stripped variant (deacon/ vs deacon).
 	addrs := []string{strings.TrimSpace(killedAgent)}
 	if trimmed := strings.TrimSuffix(killedAgent, "/"); trimmed != killedAgent {
@@ -255,7 +259,7 @@ func registerKilledTurnResume(townRoot, killedAgent, resumerAgent string) []stri
 	seenRow := map[string]bool{}
 	var rows []*beads.Issue
 	for _, addr := range addrs {
-		got, err := b.ListDeadlineBearingByAssignee(addr)
+		got, err := beads.ListDeadlineBearingByAssigneeAllStores(townRoot, addr)
 		if err != nil {
 			continue
 		}
@@ -332,9 +336,11 @@ func checkStoppedStateDeadlineWork(townRoot string, addresses ...string) []strin
 			continue
 		}
 		seenAddr[addr] = true
-		rows, err := b.ListDeadlineBearingByAssignee(addr)
+		// Cross-store census (a dog's deadline-bearing work can live in any
+		// rig store); store errors are best-effort skips.
+		rows, err := beads.ListDeadlineBearingByAssigneeAllStores(townRoot, addr)
 		if err != nil {
-			continue // best-effort
+			continue
 		}
 		for _, row := range rows {
 			if seenRow[row.ID] {
@@ -409,8 +415,6 @@ func checkStopDeadlineContract(townRoot, address string) string {
 	if townRoot == "" || address == "" {
 		return ""
 	}
-	b := beads.New(townRoot)
-
 	// Identity drift tolerance: query the detected address and its
 	// trailing-slash-stripped variant (deacon/ vs deacon).
 	addrs := []string{strings.TrimSpace(address)}
@@ -425,9 +429,12 @@ func checkStopDeadlineContract(townRoot, address string) string {
 			continue
 		}
 		seen[addr] = true
-		rows, err := b.ListDeadlineBearingByAssignee(addr)
+		// Cross-store census: the agent's deadline-bearing plan can live in
+		// any rig store (bd list is store-local). Store errors never block a
+		// turn — best-effort only.
+		rows, err := beads.ListDeadlineBearingByAssigneeAllStores(townRoot, addr)
 		if err != nil {
-			continue // turn-boundary hook is best-effort; never block on store errors
+			continue
 		}
 		for _, row := range rows {
 			if seen[row.ID] {
