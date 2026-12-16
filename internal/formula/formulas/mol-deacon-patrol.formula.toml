@@ -75,6 +75,33 @@ create wisps, do NOT send mail or nudge (orphan noise). Log the stand-down
 and end the turn; cleanup belongs to the daemon-side reaper, not to a
 session that no longer owns its pane.
 
+## Recipient-Routed Wake (hq-pp33)
+
+The idle wait (`await-signal` in loop-or-exit) runs in STRICT recipient mode
+(`--recipient-only`): this session wakes only on events ADDRESSED to it
+(recipient = its tmux session name, auto-detected from $GT_SESSION) —
+direct mail to deacon/, escalations to deacon, nudges to deacon, hooks
+assigned to deacon. Broadcast events stay on the shared stream for the
+feed/audit/TUI but no longer wake pane-bound patrols.
+
+Why: the shared `.events.jsonl` broadcast woke ANY watcher, so paneless
+orphan sessions (ghost-race family, hq-ccc/hq-53e) self-waked on
+town-wide activity and double-burned patrol wisps. A session without
+$GT_SESSION cannot run strict mode at all — the command refuses to start —
+so orphans can only be reaped (pane-owner gate + handoff-reap are the
+backstops). This closes the orphan fan-out root (hq-lokp candidate 2) at
+the routing layer.
+
+What did NOT change: dispatch discovery was never event-driven (bead
+creation emits no feed event; the daemon scheduler runs on its own ticks),
+and the backoff timer is untouched — timeouts still fire at ≤15m and still
+write the heartbeat the witnesses observe. What the deacon now loses is
+early wake on activity not addressed to it: that was churn, not dispatch.
+
+If `await-signal --recipient-only` errors with "requires a recipient
+identity", this session is NOT pane-bound (orphan): do NOT retry, do NOT
+continue the patrol loop — log it and end the turn.
+
 ## Abbreviated Patrol Mode (Idle Effort Tuning)
 
 When `await-signal` outputs `EFFORT: reduced`, run an ABBREVIATED patrol.
@@ -113,7 +140,7 @@ When `await-signal` outputs `EFFORT: full`, run all steps thoroughly (normal mod
 
 The goal: idle cycles should burn ~10% of the tokens a full patrol uses."""
 formula = "mol-deacon-patrol"
-version = 18
+version = 19
 
 [vars]
 [vars.wisp_type]
@@ -1396,23 +1423,29 @@ Refresh the heartbeat again immediately before the long idle wait:
 gt deacon heartbeat "pre-await checkpoint"
 ```
 
-Use await-signal with exponential backoff to wait for activity:
+Use await-signal with exponential backoff to wait for activity (STRICT
+recipient mode — wakes only on events addressed to this session, hq-pp33):
 
 ```bash
 gt mol step await-signal --agent-bead hq-deacon \
+  --recipient-only \
   --backoff-base 60s --backoff-mult 2 --backoff-max 15m
 ```
 
 This command:
-1. Subscribes to `bd activity --follow` (beads activity feed)
-2. Returns IMMEDIATELY when any beads activity occurs
-3. If no activity, times out with exponential backoff:
+1. Tails `<townRoot>/.events.jsonl` for new events
+2. Returns IMMEDIATELY when an event addressed to hq-deacon arrives
+   (broadcast events are ignored — see Recipient-Routed Wake above)
+3. If no addressed event, times out with exponential backoff:
    - First timeout: 60s
    - Second timeout: 120s
    - Third timeout: 240s
    - ...capped at 15 minutes max
 4. Tracks `idle:N` label on hq-deacon bead for backoff state
 5. Outputs `EFFORT: reduced` or `EFFORT: full` directive for next cycle
+
+If the command errors with "requires a recipient identity", this session
+is not pane-bound (orphan): do NOT retry and do NOT loop — end the turn.
 
 **On signal received** (activity detected):
 Reset the idle counter and start next patrol cycle:
