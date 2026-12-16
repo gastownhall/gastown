@@ -695,6 +695,17 @@ func runDone(cmd *cobra.Command, args []string) (retErr error) {
 	polecatName := worktree.polecatName
 	sender := worktree.actor
 
+	// Stopped-state resumer-triple duty (spec R4): a COMPLETED gt done ends
+	// the polecat session. If deadline-bearing work is left without an
+	// external resumer triple, name the violation (best-effort, non-fatal —
+	// the wake-gap audit + deacon re-fire are the backstop). Failed/deferred/
+	// escalated paths preserve the session for recovery, so they are exempt.
+	if exitType == ExitCompleted {
+		checkStoppedStateDeadlineWork(townRoot,
+			fmt.Sprintf("%s/polecats/%s", rigName, polecatName),
+			fmt.Sprintf("%s/%s", rigName, polecatName))
+	}
+
 	g := git.NewGit(cwd)
 
 	branch, err := g.CurrentBranch()

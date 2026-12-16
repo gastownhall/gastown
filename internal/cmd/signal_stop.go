@@ -60,10 +60,11 @@ func runSignalStop(cmd *cobra.Command, args []string) error {
 	}
 
 	// Run checks in parallel for speed (<500ms budget).
-	// Mail and slung-work checks are independent and each shells out to bd.
-	var mailReason, workReason string
+	// Mail, slung-work, and deadline-contract checks are independent and
+	// each shells out to bd.
+	var mailReason, workReason, deadlineReason string
 	var wg sync.WaitGroup
-	wg.Add(2)
+	wg.Add(3)
 
 	go func() {
 		defer wg.Done()
@@ -75,6 +76,14 @@ func runSignalStop(cmd *cobra.Command, args []string) error {
 		workReason = checkStopSlungWork(townRoot)
 	}()
 
+	go func() {
+		defer wg.Done()
+		// Completion contract (spec R4): a turn ending with a deadline-bearing
+		// plan incomplete must post a status bead, request a wake, and name an
+		// owner — the three travel together. Read-only, best-effort.
+		deadlineReason = checkStopDeadlineContract(townRoot, address)
+	}()
+
 	wg.Wait()
 
 	// Determine the block reason (mail takes priority)
@@ -83,6 +92,8 @@ func runSignalStop(cmd *cobra.Command, args []string) error {
 		reason = mailReason
 	} else if workReason != "" {
 		reason = workReason
+	} else if deadlineReason != "" {
+		reason = deadlineReason
 	}
 
 	statePath := stopStateFilePath(address)

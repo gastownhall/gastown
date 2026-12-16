@@ -685,6 +685,15 @@ func runDogDone(cmd *cobra.Command, args []string) error {
 		return nil
 	}
 
+	// Stopped-state resumer-triple duty (spec R4): this session is about to
+	// stop. If it still carries deadline-bearing work without an external
+	// resumer triple, name the violation (best-effort, non-fatal — the
+	// wake-gap audit + deacon re-fire are the backstop).
+	if townRoot, err := workspace.FindFromCwd(); err == nil && townRoot != "" {
+		dogAddress := "deacon/dogs/" + name
+		checkStoppedStateDeadlineWork(townRoot, dogAddress, strings.TrimSuffix(dogAddress, "/"))
+	}
+
 	if err := mgr.ClearWork(name); err != nil {
 		return fmt.Errorf("clearing work for dog %s: %w", name, err)
 	}

@@ -1024,6 +1024,15 @@ Done:
 	// Check if force-kill threshold reached
 	if agentState.ShouldForceKill(healthCheckFailures) {
 		fmt.Printf("%s Agent %s should be force-killed\n", style.Bold.Render("✗"), agent)
+		// Killed-turn RESUME duty (spec R4): the factory is about to kill this
+		// agent's session. Record a named external RESUME owner + automatic
+		// re-trigger (resumer triple) on its deadline-bearing work so the
+		// factory does not wait for a human to notice. Best-effort store
+		// bookkeeping only — pause law: no scheduler surgery, no spawning.
+		if ids := registerKilledTurnResume(townRoot, agent, "deacon"); len(ids) > 0 {
+			fmt.Printf("%s Recorded resumer triple (agent=deacon, mechanism=%s) on deadline-bearing bead(s): %s\n",
+				style.Dim.Render("↻"), killedTurnMechanism, strings.Join(ids, ", "))
+		}
 		return NewSilentExit(2) // Exit code 2 = should force-kill
 	}
 
@@ -1094,6 +1103,15 @@ func runDeaconForceKill(cmd *cobra.Command, args []string) error {
 	// Step 3: Update agent bead state (optional - best effort)
 	fmt.Printf("%s Updating agent bead state to 'killed'...\n", style.Dim.Render("3."))
 	updateAgentBeadState(townRoot, agent, "killed", reason)
+
+	// Step 3b: Killed-turn RESUME duty (spec R4): record a named external
+	// RESUME owner + automatic re-trigger (resumer triple) on the killed
+	// agent's deadline-bearing work. Best-effort store bookkeeping only —
+	// pause law: no scheduler surgery, no spawning.
+	if ids := registerKilledTurnResume(townRoot, agent, "deacon"); len(ids) > 0 {
+		fmt.Printf("%s Recorded resumer triple (agent=deacon, mechanism=%s) on deadline-bearing bead(s): %s\n",
+			style.Dim.Render("3b."), killedTurnMechanism, strings.Join(ids, ", "))
+	}
 
 	// Step 4: Notify mayor (optional)
 	if !forceKillSkipNotify {
