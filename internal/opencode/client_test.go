@@ -224,3 +224,121 @@ func TestClientRejectsUnsafeSessionID(t *testing.T) {
 		t.Errorf("DeleteSession with unsafe ID = %v, want invalid-path error", err)
 	}
 }
+
+// TestGetSessionWrappedShape pins the live serve's single-session response
+// shape: {"data": {...}}. The reaper's delete path depends on decoding this
+// correctly (a zero session would fail the directory gate).
+func TestGetSessionWrappedShape(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/session/ses_wrapped" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"data": map[string]any{
+				"id":       "ses_wrapped",
+				"outcome":  "succeeded",
+				"location": map[string]any{"directory": "/gt/deacon"},
+				"time":     map[string]any{"created": 111, "updated": 222, "busy": 333, "idle": 444},
+			},
+		})
+	}))
+	defer srv.Close()
+
+	c := NewClientForService(testService(srv.URL), srv.Client())
+	sess, err := c.GetSession(context.Background(), "ses_wrapped")
+	if err != nil {
+		t.Fatalf("GetSession: %v", err)
+	}
+	if sess.ID != "ses_wrapped" || sess.Outcome != "succeeded" {
+		t.Errorf("unexpected session: %+v", sess)
+	}
+	if sess.Location.Directory != "/gt/deacon" {
+		t.Errorf("directory = %q", sess.Location.Directory)
+	}
+	if sess.Time.Created != 111 || sess.Time.Busy != 333 || sess.Time.Idle != 444 {
+		t.Errorf("time = %+v", sess.Time)
+	}
+}
+
+// TestGetSessionEmptyBodyIsNotFound guards the fail-safe: a response that
+// carries neither wrapped nor bare ID must not yield a zero session.
+func TestGetSessionEmptyBodyIsNotFound(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"data":{}}`))
+	}))
+	defer srv.Close()
+
+	c := NewClientForService(testService(srv.URL), srv.Client())
+	_, err := c.GetSession(context.Background(), "ses_empty")
+	if err != ErrNotFound {
+		t.Errorf("GetSession with empty data = %v, want ErrNotFound", err)
+	}
+}
+
+// TestListSessionsPagination pins the cursor-following walk of GET /api/session.
+func TestListSessionsPagination(t *testing.T) {
+	var paths []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/session" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		paths = append(paths, r.URL.RawQuery)
+		switch r.URL.RawQuery {
+		case "":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": []map[string]any{
+					{"id": "ses_1", "location": map[string]any{"directory": "/gt/deacon"}},
+				},
+				"cursor": map[string]any{"next": "PAGE2CURSOR"},
+			})
+		case "cursor=PAGE2CURSOR":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": []map[string]any{
+					{"id": "ses_2", "location": map[string]any{"directory": "/gt/deacon"}},
+					{"id": "ses_3", "location": map[string]any{"directory": "/gt/mayor"}},
+				},
+				// No next — walk ends.
+			})
+		default:
+			w.WriteHeader(http.StatusBadRequest)
+		}
+	}))
+	defer srv.Close()
+
+	c := NewClientForService(testService(srv.URL), srv.Client())
+	sessions, err := c.ListSessions(context.Background(), 20)
+	if err != nil {
+		t.Fatalf("ListSessions: %v", err)
+	}
+	if len(sessions) != 3 {
+		t.Fatalf("sessions = %d, want 3: %+v", len(sessions), sessions)
+	}
+	if sessions[0].ID != "ses_1" || sessions[2].ID != "ses_3" {
+		t.Errorf("unexpected order: %s %s %s", sessions[0].ID, sessions[1].ID, sessions[2].ID)
+	}
+	if len(paths) != 2 {
+		t.Errorf("requests = %v, want 2 pages", paths)
+	}
+}
+
+// TestListSessionsMaxPagesBound ensures a runaway cursor cannot loop forever.
+func TestListSessionsMaxPagesBound(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"data":   []map[string]any{{"id": "ses_loop"}},
+			"cursor": map[string]any{"next": "AGAIN"},
+		})
+	}))
+	defer srv.Close()
+
+	c := NewClientForService(testService(srv.URL), srv.Client())
+	sessions, err := c.ListSessions(context.Background(), 3)
+	if err != nil {
+		t.Fatalf("ListSessions: %v", err)
+	}
+	if len(sessions) != 3 {
+		t.Errorf("sessions = %d, want 3 (page-capped)", len(sessions))
+	}
+}

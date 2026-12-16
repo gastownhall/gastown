@@ -33,6 +33,8 @@ import (
 	"github.com/steveyegge/gastown/internal/feed"
 	gitpkg "github.com/steveyegge/gastown/internal/git"
 	"github.com/steveyegge/gastown/internal/mayor"
+	"github.com/steveyegge/gastown/internal/opencode"
+	"github.com/steveyegge/gastown/internal/orphanreap"
 	"github.com/steveyegge/gastown/internal/polecat"
 	"github.com/steveyegge/gastown/internal/refinery"
 	"github.com/steveyegge/gastown/internal/rig"
@@ -1705,6 +1707,136 @@ func (d *Daemon) deaconKillDeferred(sessionName string, elapsed, limit time.Dura
 	return true
 }
 
+// newDeaconServeClient is the seam through which the predecessor
+// capture/reap path reaches the shared opencode serve. Tests swap it for a
+// client pointed at an httptest server.
+var newDeaconServeClient = func() (*opencode.Client, error) { return opencode.NewClient() }
+
+// captureDeaconPredecessorSession records the pane-bound server-side session
+// of the deacon tmux session BEFORE its pane is killed, so that
+// reapDeaconPredecessorRecord can terminate the server-side counterpart after
+// the respawn (hq-lokp — the daemon kill path of the hq-ccc orphan factory:
+// killing the pane leaves the serve session running as an orphan that keeps
+// taking turns, closes wisps it does not own, and manufactures echo-wakes).
+//
+// Correlation follows the mayor's recipe (hq-53e, verified live 2026-12-16):
+// the pane frontend creates its serve session within ~1s of pane start. We
+// resolve the pane process (pid + /proc start ticks), list the serve's
+// sessions, and keep those in the deacon workdir created within
+// DefaultCorrelationTolerance AFTER pane start (sessions created earlier
+// belong to an older pane generation). A record is written only when exactly
+// one candidate exists:
+//
+//   - zero candidates: cannot correlate (procfs unreadable, serve session not
+//     created yet, workdir mismatch) — fail safe, no record;
+//   - more than one: ambiguous pane generation (echo-wake inside the window)
+//     — fail safe, no record.
+//
+// Best-effort throughout: every failure is logged and never blocks the
+// restart. The record doubles as a crash-safe artifact: if the daemon dies
+// between capture and reap, the record ages out via orphanreap.RecordTTL.
+func (d *Daemon) captureDeaconPredecessorSession(sessionName string) (orphanreap.Record, bool) {
+	if d.tmux == nil {
+		return orphanreap.Record{}, false
+	}
+	workDir := filepath.Join(d.config.TownRoot, "deacon")
+
+	pidStr, err := d.tmux.GetPanePID(sessionName)
+	if err != nil {
+		d.logger.Printf("Stuck-agent-dog: predecessor capture: cannot read pane pid of %s (%v)", sessionName, err)
+		return orphanreap.Record{}, false
+	}
+	panePID, err := strconv.Atoi(strings.TrimSpace(pidStr))
+	if err != nil || panePID <= 0 {
+		d.logger.Printf("Stuck-agent-dog: predecessor capture: bad pane pid %q for %s", pidStr, sessionName)
+		return orphanreap.Record{}, false
+	}
+	paneStart, ok := orphanreap.ProcessStartEpoch(panePID)
+	if !ok {
+		d.logger.Printf("Stuck-agent-dog: predecessor capture: cannot read process start of pane pid %d (procfs unavailable); skipping", panePID)
+		return orphanreap.Record{}, false
+	}
+
+	client, err := newDeaconServeClient()
+	if err != nil {
+		d.logger.Printf("Stuck-agent-dog: predecessor capture: opencode serve unreachable (%v); skipping", err)
+		return orphanreap.Record{}, false
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	sessions, err := client.ListSessions(ctx, orphanreap.DefaultListMaxPages)
+	if err != nil {
+		d.logger.Printf("Stuck-agent-dog: predecessor capture: listing serve sessions failed (%v); skipping", err)
+		return orphanreap.Record{}, false
+	}
+	candidates := orphanreap.CorrelatePaneSessions(sessions, workDir, paneStart, orphanreap.DefaultCorrelationTolerance)
+	if len(candidates) != 1 {
+		d.logger.Printf("Stuck-agent-dog: predecessor capture: %d candidate pane-bound session(s) in %s (pane pid %d, start %s); need exactly one — no record (fail safe)",
+			len(candidates), workDir, panePID, paneStart.Format(time.RFC3339))
+		return orphanreap.Record{}, false
+	}
+
+	rec := orphanreap.Record{
+		SessionID:   candidates[0].ID,
+		Directory:   workDir,
+		PanePID:     panePID,
+		PaneStart:   orphanreap.ProcessStartTicks(panePID),
+		RecordedAt:  time.Now().Unix(),
+		Role:        "deacon",
+		SessionName: sessionName,
+	}
+	recordPath := orphanreap.RecordPathIn(workDir)
+	if err := orphanreap.WriteRecord(recordPath, rec); err != nil {
+		d.logger.Printf("Stuck-agent-dog: predecessor capture: writing record %s failed (%v)", recordPath, err)
+		return orphanreap.Record{}, false
+	}
+	d.logger.Printf("Stuck-agent-dog: predecessor capture: recorded pane-bound session %s (pane pid %d, dir %s) for reap after respawn",
+		rec.SessionID, panePID, workDir)
+	return rec, true
+}
+
+// reapDeaconPredecessorRecord terminates the server-side session recorded by
+// captureDeaconPredecessorSession, after the stuck pane was killed and the
+// fresh one respawned. The shared reaper (internal/orphanreap) holds the
+// fail-safe gates: the recorded frontend must be provably gone (pid dead or
+// start ticks mismatched = reused) and the session must still live in the
+// recorded workdir before anything is deleted.
+//
+// The recorded frontend may need a moment to die after KillSession, so while
+// it is still alive the record is NOT consumed — the loop waits and retries a
+// bounded number of times. Transient reaper outcomes (serve unreachable,
+// verify/delete failure, unknown liveness) keep the record and are retried
+// the same way. Worst case the record is left on disk for the TTL sweep.
+func (d *Daemon) reapDeaconPredecessorRecord(rec orphanreap.Record) {
+	const maxAttempts = 3
+	recordPath := orphanreap.RecordPathIn(rec.Directory)
+
+	for attempt := 1; attempt <= maxAttempts; attempt++ {
+		if liveness := orphanreap.FrontendLiveness(rec.PanePID, rec.PaneStart); liveness == "alive" {
+			d.logger.Printf("Stuck-agent-dog: predecessor reap: pane frontend %d still alive (attempt %d/%d); waiting without consuming the record",
+				rec.PanePID, attempt, maxAttempts)
+			if attempt < maxAttempts {
+				time.Sleep(2 * time.Second)
+			}
+			continue
+		}
+		action, err := orphanreap.Reap(recordPath, false, d.logger.Writer(), func() (orphanreap.SessionDeleter, error) {
+			return newDeaconServeClient()
+		}, "")
+		if err != nil {
+			d.logger.Printf("Stuck-agent-dog: predecessor reap: %v", err)
+			return
+		}
+		if !strings.Contains(action, "record kept") {
+			return // terminal outcome (deleted / record removed) — nothing left to retry
+		}
+		if attempt < maxAttempts {
+			time.Sleep(2 * time.Second)
+		}
+	}
+	d.logger.Printf("Stuck-agent-dog: predecessor reap: giving up after %d attempts; record %s left for the TTL sweep", maxAttempts, recordPath)
+}
+
 // restartStuckDeacon kills a stuck Deacon session and respawns it.
 // Uses RestartTracker for exponential backoff and crash-loop prevention.
 // Notifies via gt-notify (zero token cost) if the notify script exists.
@@ -1744,6 +1876,12 @@ func (d *Daemon) restartStuckDeacon(sessionName, reason string) {
 		}
 	}
 
+	// Capture the pane-bound server-side session BEFORE the kill so it can be
+	// reaped after respawn (hq-lokp: the daemon kill path of the hq-ccc orphan
+	// factory — without this, killing the pane leaves the serve session alive
+	// as an orphan that keeps taking turns).
+	predRec, predOK := d.captureDeaconPredecessorSession(sessionName)
+
 	// Kill the stuck session
 	d.logger.Printf("Stuck-agent-dog: killing stuck Deacon session %s (reason: %s)", sessionName, reason)
 	if err := d.tmux.KillSession(sessionName); err != nil {
@@ -1756,6 +1894,14 @@ func (d *Daemon) restartStuckDeacon(sessionName, reason string) {
 
 	// Respawn via ensureDeaconRunning (which uses deacon.Manager)
 	d.ensureDeaconRunning()
+
+	// Reap the captured predecessor session now that the old frontend is gone
+	// and the fresh pane is up. Runs even when respawn verification below
+	// fails — the orphan cleanup is independent of the respawn outcome, and
+	// the reaper's gates keep it fail-safe.
+	if predOK {
+		d.reapDeaconPredecessorRecord(predRec)
+	}
 
 	// Verify it came back
 	hasSession, err := d.tmux.HasSession(sessionName)

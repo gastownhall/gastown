@@ -97,12 +97,15 @@ func LoadService() (*ServiceInfo, error) {
 // SessionInfo is the subset of a serve session object the reaper needs.
 type SessionInfo struct {
 	ID       string `json:"id"`
+	Outcome  string `json:"outcome,omitempty"` // set when the session's run completed (e.g. "succeeded")
 	Location struct {
 		Directory string `json:"directory"`
 	} `json:"location"`
 	Time struct {
 		Created int64 `json:"created"`
 		Updated int64 `json:"updated"`
+		Busy    int64 `json:"busy"`
+		Idle    int64 `json:"idle"`
 	} `json:"time"`
 }
 
@@ -174,6 +177,9 @@ func bodySnippet(resp *http.Response, n int) string {
 }
 
 // GetSession fetches one session by full ID. Returns ErrNotFound on 404.
+//
+// The serve returns single-session GETs wrapped in {"data": {...}}; older/
+// alternate builds may return the bare object. Both shapes are accepted.
 func (c *Client) GetSession(ctx context.Context, sessionID string) (*SessionInfo, error) {
 	resp, err := c.do(ctx, http.MethodGet, "/api/session/"+sessionID)
 	if err != nil {
@@ -186,11 +192,79 @@ func (c *Client) GetSession(ctx context.Context, sessionID string) (*SessionInfo
 	if resp.StatusCode >= 400 {
 		return nil, fmt.Errorf("GET /api/session/%s: %s: %s", sessionID, resp.Status, bodySnippet(resp, 200))
 	}
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, fmt.Errorf("reading session %s response: %w", sessionID, err)
+	}
+	// Wrapped shape: {"data": {...}}.
+	var wrapped struct {
+		Data SessionInfo `json:"data"`
+	}
+	if err := json.Unmarshal(body, &wrapped); err == nil && wrapped.Data.ID != "" {
+		info := wrapped.Data
+		return &info, nil
+	}
+	// Bare shape: {...} at top level.
 	var sess SessionInfo
-	if err := json.NewDecoder(resp.Body).Decode(&sess); err != nil {
+	if err := json.Unmarshal(body, &sess); err != nil {
 		return nil, fmt.Errorf("decoding session %s: %w", sessionID, err)
 	}
+	if sess.ID == "" {
+		// Neither shape carried an ID — treat as not found rather than
+		// handing the caller a zero session (fail safe downstream).
+		return nil, ErrNotFound
+	}
 	return &sess, nil
+}
+
+// SessionCursor is the pagination cursor of the session-list endpoint.
+type SessionCursor struct {
+	Previous string `json:"previous"`
+	Next     string `json:"next"`
+}
+
+// SessionListPage is one page of the session-list response.
+type SessionListPage struct {
+	Data   []SessionInfo  `json:"data"`
+	Cursor *SessionCursor `json:"cursor"`
+}
+
+// ListSessions fetches sessions from the serve, following pagination cursors
+// for up to maxPages pages (<=0 means 1). A mid-walk failure returns the
+// error — callers must fail safe (never guess a partial session set).
+func (c *Client) ListSessions(ctx context.Context, maxPages int) ([]SessionInfo, error) {
+	if maxPages <= 0 {
+		maxPages = 1
+	}
+	var out []SessionInfo
+	cursor := ""
+	for page := 0; page < maxPages; page++ {
+		path := "/api/session"
+		if cursor != "" {
+			path += "?cursor=" + url.QueryEscape(cursor)
+		}
+		resp, err := c.do(ctx, http.MethodGet, path)
+		if err != nil {
+			return nil, err
+		}
+		if resp.StatusCode >= 400 {
+			body := bodySnippet(resp, 200)
+			resp.Body.Close()
+			return nil, fmt.Errorf("GET %s: %s: %s", path, resp.Status, body)
+		}
+		var pageData SessionListPage
+		err = json.NewDecoder(resp.Body).Decode(&pageData)
+		resp.Body.Close()
+		if err != nil {
+			return nil, fmt.Errorf("decoding session list page %d: %w", page, err)
+		}
+		out = append(out, pageData.Data...)
+		if pageData.Cursor == nil || pageData.Cursor.Next == "" {
+			break
+		}
+		cursor = pageData.Cursor.Next
+	}
+	return out, nil
 }
 
 // InterruptSession stops in-flight work for a session without deleting it
