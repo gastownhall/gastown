@@ -227,10 +227,15 @@ Examples:
 
 var deaconResumeCmd = &cobra.Command{
 	Use:   "resume",
-	Short: "Resume the Deacon to allow patrol actions",
+	Short: "Resume the Deacon to allow patrol actions (human-only)",
 	Long: `Resume the Deacon so it can perform patrol actions again.
 
-This removes the pause file and allows the Deacon to work normally.`,
+This removes the pause file and allows the Deacon to work normally.
+
+HUMAN-ONLY (pause-law-D5): agent sessions (GT_ROLE/BD_ACTOR set) are
+refused — a paused Deacon is never auto-resumed by the patrol itself.
+Humans debugging from inside an agent session must run:
+  env -u GT_ROLE -u BD_ACTOR gt deacon resume`,
 	RunE: runDeaconResume,
 }
 
@@ -1410,8 +1415,43 @@ func runDeaconPause(cmd *cobra.Command, args []string) error {
 	return nil
 }
 
+// deaconResumeAgentCaller returns a non-empty identity string when the current
+// process runs inside a Gas Town agent session (GT_ROLE or BD_ACTOR is set at
+// tmux spawn), or "" when running as a human. Used by human-only commands like
+// 'gt deacon resume' to enforce pause-law-D5 (hq-u1vg).
+func deaconResumeAgentCaller() string {
+	if role := os.Getenv("GT_ROLE"); role != "" {
+		return "GT_ROLE=" + role
+	}
+	if actor := os.Getenv("BD_ACTOR"); actor != "" {
+		return "BD_ACTOR=" + actor
+	}
+	return ""
+}
+
 // runDeaconResume resumes the Deacon to allow patrol actions.
+//
+// Pause-law-D5 (hq-u1vg): a human pause is a hard gate — only a human may lift
+// it. Agent sessions carry GT_ROLE/BD_ACTOR (set at tmux spawn); this command
+// REFUSES those callers unconditionally so a patrol cycle can never auto-resume
+// itself — not even after a daemon restart or watchdog kill. The 2026-12-16
+// 00:33Z near-miss ran 'gt deacon resume' as a patrol cycle's FIRST action,
+// before checking pause state, and briefly lifted a human pause; the 00:18Z
+// cycle handled the identical trigger correctly by refusing. Humans debugging
+// from inside an agent session must use:
+//
+//	env -u GT_ROLE -u BD_ACTOR gt deacon resume
 func runDeaconResume(cmd *cobra.Command, args []string) error {
+	// Agent-caller gate: refuse before any pause state is touched.
+	if caller := deaconResumeAgentCaller(); caller != "" {
+		msg := "REFUSED: 'gt deacon resume' is a human-only command (pause-law-D5): " +
+			"caller is an agent session (" + caller + "). " +
+			"A human pause may only be lifted by a human; the Deacon patrol must NEVER auto-resume. " +
+			"Human override from this session: env -u GT_ROLE -u BD_ACTOR gt deacon resume"
+		fmt.Fprintln(os.Stderr, msg)
+		return errors.New("resume refused: human-only command (pause-law-D5)")
+	}
+
 	townRoot, err := workspace.FindFromCwdOrError()
 	if err != nil {
 		return fmt.Errorf("not in a Gas Town workspace: %w", err)

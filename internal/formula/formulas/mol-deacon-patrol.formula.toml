@@ -72,7 +72,7 @@ When `await-signal` outputs `EFFORT: full`, run all steps thoroughly (normal mod
 
 The goal: idle cycles should burn ~10% of the tokens a full patrol uses."""
 formula = "mol-deacon-patrol"
-version = 15
+version = 16
 
 [vars]
 [vars.wisp_type]
@@ -98,7 +98,18 @@ gt deacon heartbeat "starting patrol cycle"
 ```
 
 This MUST run before any other step. Skipping it risks the daemon killing a healthy
-Deacon mid-cycle."""
+Deacon mid-cycle.
+
+> **PAUSE-LAW-D5 — pause state gates EVERY action (hq-u1vg).**
+> `gt deacon heartbeat` REFUSES with "Deacon is paused" when a human pause is
+> active (`<town root>/.runtime/deacon/paused.json`). That refusal is a HARD
+> STOP: end the cycle immediately. Do NOT run any other patrol step. Do NOT
+> run `gt deacon resume` — resume is a human-only command and the CLI refuses
+> agent callers. NEVER auto-resume, not even after a daemon restart or
+> watchdog kill. Log "PAUSED — waiting for human to resume" and exit; only a
+> human lifts the pause. Precedent: the 2026-12-16 00:18Z cycle handled the
+> identical trigger correctly by refusing; the 00:33Z cycle violated pause-law-D5
+> by resuming BEFORE checking pause state — do not repeat it."""
 
 [[steps]]
 id = "inbox-check"
