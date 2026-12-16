@@ -20,6 +20,7 @@ var (
 	mailTo            string   // --to flag (alternative to positional arg)
 	mailFrom          string   // --from flag (override sender, for relay/bridge use)
 	mailSendSelf      bool
+	mailHuman         bool // --human flag (send to the human overseer)
 	mailCC            []string // CC recipients
 	mailInboxJSON     bool
 	mailReadJSON      bool
@@ -86,7 +87,8 @@ ADDRESS FORMATS:
   <rig>/refinery      → Rig's Refinery
   <rig>/<polecat>     → Polecat (e.g., greenplace/Toast)
   <rig>/crew/<name>   → Crew worker (e.g., greenplace/crew/max)
-  --human             → Special: human overseer
+  overseer            → Human operator (host-side alert channel)
+  --human             → Alias for overseer (send to the human operator)
 
 COMMANDS:
   inbox     View your inbox
@@ -105,7 +107,17 @@ Addresses:
   <rig>/refinery   - Send to a rig's Refinery
   <rig>/<polecat>  - Send to a specific polecat
   <rig>/           - Broadcast to a rig
+  overseer         - Send to the human operator (host-side alert channel)
   list:<name>      - Send to a mailing list (fans out to all members)
+
+Well-known human aliases:
+  --human          - Flag form: equivalent to sending to 'overseer'
+  --to=--human     - The literal address '--human' also resolves to 'overseer'
+
+The overseer is the human operator (not an AI agent). Mail to the overseer
+is persisted in the town store (assignee: overseer) and surfaced via the
+overseer session banner when a session exists. Use it for host-side CRITICAL
+alerts (daemon death, container down, OOM) that must reach the human.
 
 Mailing lists are defined in <town-root>/config/messaging.json and allow
 sending to multiple recipients at once. Each recipient gets their
@@ -134,6 +146,7 @@ Examples:
   gt mail send greenplace/Toast -s "Urgent" -m "Help!" --urgent
   gt mail send mayor/ -s "Re: Status" -m "Done" --reply-to msg-abc123
   gt mail send --self -s "Handoff" -m "Context for next session"
+  gt mail send --human -s "CRITICAL" -m "Daemon down"
   gt mail send greenplace/Toast -s "Update" -m "Progress report" --cc overseer
   gt mail send list:oncall -s "Alert" -m "System down"
 
@@ -476,6 +489,7 @@ func init() {
 	mailSendCmd.Flags().StringVar(&mailTo, "to", "", "Recipient address (alternative to positional argument)")
 	mailSendCmd.Flags().StringVar(&mailFrom, "from", "", "Override sender address (for relay/bridge use)")
 	mailSendCmd.Flags().BoolVar(&mailSendSelf, "self", false, "Send to self (auto-detect from cwd)")
+	mailSendCmd.Flags().BoolVar(&mailHuman, "human", false, "Send to the human overseer (well-known human recipient; alias for 'overseer')")
 	mailSendCmd.Flags().StringArrayVar(&mailCC, "cc", nil, "CC recipients (can be used multiple times)")
 	_ = mailSendCmd.MarkFlagRequired("subject") // cobra flags: error only at runtime if missing
 

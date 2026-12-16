@@ -1198,7 +1198,10 @@ func (r *Router) sendToSingle(msg *Message) error {
 		MsgType:  string(msg.Type),
 	}, err)
 	if err != nil {
-		return fmt.Errorf("sending message: %w", err)
+		// Include the target store so store-init failures (e.g. "database not
+		// initialized: issue_prefix config is missing") identify WHERE the
+		// problem is, not just that bd failed (hq-ntrc).
+		return fmt.Errorf("sending message to %s: %w (beads store: %s)", toIdentity, err, beadsDir)
 	}
 
 	// Notify recipient if they have an active session (best-effort notification).

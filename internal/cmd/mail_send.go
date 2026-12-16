@@ -32,7 +32,20 @@ func runMailSend(cmd *cobra.Command, args []string) error {
 
 	var to string
 
-	if mailSendSelf {
+	// --human targets the human overseer. Reject combinations that would
+	// silently drop the explicit recipient (hq-ntrc).
+	if mailHuman {
+		if mailSendSelf {
+			return fmt.Errorf("cannot use --human with --self")
+		}
+		if mailTo != "" {
+			return fmt.Errorf("cannot use --human with --to")
+		}
+		if len(args) > 0 {
+			return fmt.Errorf("cannot use --human with a positional address")
+		}
+		to = mail.HumanRecipientAddress
+	} else if mailSendSelf {
 		// Auto-detect identity from cwd
 		cwd, err := os.Getwd()
 		if err != nil {
@@ -62,7 +75,7 @@ func runMailSend(cmd *cobra.Command, args []string) error {
 	} else if len(args) > 0 {
 		to = args[0]
 	} else {
-		return fmt.Errorf("address required (use positional arg, --to, or --self)")
+		return fmt.Errorf("address required (use positional arg, --to, --self, or --human)")
 	}
 
 	// All mail uses town beads (two-level architecture)

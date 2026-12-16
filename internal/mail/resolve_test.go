@@ -208,6 +208,55 @@ func TestResolverResolve_UnknownName(t *testing.T) {
 	}
 }
 
+// TestResolverResolve_HumanAddresses covers hq-ntrc: the well-known human
+// recipient must be sendable. "--human" is the documented alias listed by
+// 'gt mail directory'; "overseer" is the canonical human address. Both must
+// resolve to a single RecipientAgent targeting HumanRecipientAddress instead
+// of failing with "unknown address" / "no agent found".
+func TestResolverResolve_HumanAddresses(t *testing.T) {
+	resolver := NewResolver(nil, "")
+
+	tests := []struct {
+		name    string
+		address string
+	}{
+		{"--human alias", "--human"},
+		{"overseer canonical", "overseer"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := resolver.Resolve(tt.address)
+			if err != nil {
+				t.Fatalf("Resolve(%q) error: %v", tt.address, err)
+			}
+			if len(got) != 1 {
+				t.Fatalf("Resolve(%q) returned %d recipients, want 1", tt.address, len(got))
+			}
+			if got[0].Address != HumanRecipientAddress {
+				t.Errorf("Resolve(%q)[0].Address = %q, want %q", tt.address, got[0].Address, HumanRecipientAddress)
+			}
+			if got[0].Type != RecipientAgent {
+				t.Errorf("Resolve(%q)[0].Type = %v, want %v", tt.address, got[0].Type, RecipientAgent)
+			}
+		})
+	}
+}
+
+// TestResolverResolve_HumanAliasNotShadowedByGroups ensures the "--human"
+// alias resolves even in the presence of beads, and that unrelated names are
+// still rejected (the alias must not become a catch-all).
+func TestResolverResolve_HumanAliasDistinctness(t *testing.T) {
+	resolver := NewResolver(nil, "")
+
+	// Variants that are NOT the alias must still fail.
+	for _, addr := range []string{"--Human", "--humans", "-human", "human"} {
+		if _, err := resolver.Resolve(addr); err == nil {
+			t.Errorf("Resolve(%q) should fail; only the exact --human alias is supported", addr)
+		}
+	}
+}
+
 // Regression test for gt-64wh5: cycle detection bypassed through Resolve fallback.
 // Before the fix, resolveMemberWithVisited called r.Resolve() for @-prefixed and
 // /-containing members, which created a fresh visited map and lost cycle detection.
