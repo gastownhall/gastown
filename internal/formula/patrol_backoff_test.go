@@ -411,3 +411,121 @@ func TestDeaconPatrolHasHeartbeatSteps(t *testing.T) {
 		t.Error("deacon patrol formula must require gt handoff after patrol report")
 	}
 }
+
+// TestPaneOwnerGuardWiring verifies the pane-owner guard (hq-c4k9) is wired
+// into the town-mutating formulas:
+//
+//   - mol-deacon-patrol: a cycle-gate step "pane-owner-check" must exist
+//     directly after "heartbeat" (needs heartbeat), inbox-check must depend
+//     on it, and every step that performs a town mutation (bd close / wisp
+//     ops / sling-dispatch) must re-run "gt pane-owner" before mutating.
+//   - mol-dog-reaper: the same cycle-gate step must gate the first action.
+//
+// Regression class: town-plane-only formula edits get wiped by
+// embedded→town syncs (hq-b3kr), and formula edits can silently drop
+// guard blocks. This test pins the wiring in the embedded source so syncs
+// are no-ops for the guard and accidental removals fail CI.
+func TestPaneOwnerGuardWiring(t *testing.T) {
+	// Town-mutating steps that must carry an inline "gt pane-owner" re-check.
+	mutationSteps := []string{
+		"gate-evaluation",            // bd gate close
+		"dispatch-gated-molecules",   // gt sling
+		"check-convoy-completion",    // gt convoy check (auto-closes convoys)
+		"dolt-health",                // gt dog dispatch / kill-imposters / dolt cleanup
+		"orphan-check",               // gt sling mol-orphan-scan
+		"session-gc",                 // gt sling mol-session-gc
+		"wisp-compact",               // gt compact (wisp ops)
+		"compact-report",             // gt compact report (runs compaction)
+		"patrol-digest",              // gt patrol digest (bead create/delete)
+		"loop-or-exit",               // gt patrol report (wisp chain) + gt handoff
+	}
+
+	content, err := formulasFS.ReadFile("formulas/mol-deacon-patrol.formula.toml")
+	if err != nil {
+		t.Fatalf("reading deacon patrol formula: %v", err)
+	}
+	f, err := Parse(content)
+	if err != nil {
+		t.Fatalf("parsing deacon patrol formula: %v", err)
+	}
+
+	// Cycle-gate step: exists, runs the guard, sits directly after heartbeat.
+	var gateIdx = -1
+	for i, step := range f.Steps {
+		if step.ID == "pane-owner-check" {
+			gateIdx = i
+			if !strings.Contains(step.Description, "gt pane-owner") {
+				t.Error("pane-owner-check step must run the \"gt pane-owner\" command")
+			}
+			if len(step.Needs) != 1 || step.Needs[0] != "heartbeat" {
+				t.Errorf("pane-owner-check must depend only on heartbeat, got %v", step.Needs)
+			}
+		}
+	}
+	if gateIdx == -1 {
+		t.Fatal("deacon patrol formula must have a \"pane-owner-check\" step (hq-c4k9)")
+	}
+	if gateIdx != 1 || f.Steps[0].ID != "heartbeat" {
+		t.Errorf("pane-owner-check must sit directly after heartbeat (first two steps), got steps[0]=%q steps[1]=%q",
+			f.Steps[0].ID, f.Steps[1].ID)
+	}
+
+	// inbox-check must depend on the gate (so no mutation can precede it).
+	for _, step := range f.Steps {
+		if step.ID == "inbox-check" {
+			hasGateDep := false
+			for _, dep := range step.Needs {
+				if dep == "pane-owner-check" {
+					hasGateDep = true
+				}
+			}
+			if !hasGateDep {
+				t.Error("inbox-check step must depend on \"pane-owner-check\" (hq-c4k9)")
+			}
+		}
+	}
+
+	// Every town-mutating step must carry the inline re-check.
+	byID := make(map[string]Step, len(f.Steps))
+	for _, step := range f.Steps {
+		byID[step.ID] = step
+	}
+	for _, id := range mutationSteps {
+		step, ok := byID[id]
+		if !ok {
+			t.Errorf("mutation step %q missing from formula", id)
+			continue
+		}
+		if !strings.Contains(step.Description, "gt pane-owner") {
+			t.Errorf("town-mutating step %q must re-run \"gt pane-owner\" before mutating (hq-c4k9)", id)
+		}
+	}
+
+	// Reaper dog formula: same cycle-gate wiring.
+	reaperContent, err := formulasFS.ReadFile("formulas/mol-dog-reaper.formula.toml")
+	if err != nil {
+		t.Fatalf("reading mol-dog-reaper formula: %v", err)
+	}
+	rf, err := Parse(reaperContent)
+	if err != nil {
+		t.Fatalf("parsing mol-dog-reaper formula: %v", err)
+	}
+	if len(rf.Steps) == 0 || rf.Steps[0].ID != "pane-owner-check" {
+		t.Fatal("mol-dog-reaper formula must open with a \"pane-owner-check\" step (hq-c4k9)")
+	}
+	if !strings.Contains(rf.Steps[0].Description, "gt pane-owner") {
+		t.Error("mol-dog-reaper pane-owner-check must run the \"gt pane-owner\" command")
+	}
+	if len(rf.Steps) < 2 || rf.Steps[1].ID != "scan" {
+		t.Fatal("mol-dog-reaper: scan must follow pane-owner-check")
+	}
+	hasGateDep := false
+	for _, dep := range rf.Steps[1].Needs {
+		if dep == "pane-owner-check" {
+			hasGateDep = true
+		}
+	}
+	if !hasGateDep {
+		t.Error("mol-dog-reaper scan step must depend on \"pane-owner-check\"")
+	}
+}

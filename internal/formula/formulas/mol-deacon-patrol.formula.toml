@@ -35,6 +35,42 @@ No WITNESS_PING mail is sent. Witnesses observe the Deacon's last_activity
 timestamp instead, and only send an alert to the Mayor if the Deacon appears
 unresponsive (>5 minutes stale). This avoids heartbeat mail spam.
 
+## Pane-Owner Guard (hq-c4k9)
+
+Town sessions must verify they still own their tmux pane generation before
+mutating town state. Echo-wake orphans and superseded predecessors (the
+hq-ccc ghost-race family) keep running after their pane is killed or
+respawned and then double-burn patrol wisps, double-dispatch work, and eat
+handoff mail from the fresh generation.
+
+`gt pane-owner` correlates $OPENCODE_SESSION_ID with the pane bound via
+$GT_SESSION (pane_pid → process-start → session-created recipe) and exits:
+
+- **0 = owner** — this session was created at the pane's start; proceed.
+- **1 = superseded/paneless** — another generation owns the pane, or this
+  session is not pane-bound at all; STAND DOWN (see the pane-owner-check
+  step for the protocol).
+- **2 = unknown** — cannot determine (procfs/tmux/serve hiccup, no
+  correlatable session); FAIL OPEN and proceed. The daemon-side reaper
+  (handoff-reap, c420cd8e) is the backstop. Never stand down on exit 2.
+
+Compaction never false-positives: a compacted session keeps its id and
+created time, so it stays inside its birth window (verified live
+2026-12-16, hq-lokp).
+
+Wiring: the `pane-owner-check` step runs the guard once at cycle start
+(right after heartbeat). Every step that performs a TOWN MUTATION — closing
+beads/convoy/gates (bd close, gt convoy check, bd gate close), wisp ops
+(gt compact, patrol report/digest), or dispatching work (gt sling, gt dog
+dispatch) — re-runs `gt pane-owner` immediately before its mutating
+commands, because a long cycle can outlive its pane generation.
+
+Stand-down rule (exit 1 anywhere): stop mutating immediately. Do NOT run
+`gt patrol report`, do NOT hand off, do NOT sling/dispatch, do NOT close or
+create wisps, do NOT send mail or nudge (orphan noise). Log the stand-down
+and end the turn; cleanup belongs to the daemon-side reaper, not to a
+session that no longer owns its pane.
+
 ## Abbreviated Patrol Mode (Idle Effort Tuning)
 
 When `await-signal` outputs `EFFORT: reduced`, run an ABBREVIATED patrol.
@@ -42,6 +78,7 @@ This happens when idle_cycles >= {{idle_effort_threshold}} (no activity detected
 
 Abbreviated patrol rules:
 - **heartbeat**: ALWAYS run (required by daemon).
+- **pane-owner-check**: ALWAYS run (cheap; a superseded session must not mutate anything this cycle).
 - **inbox-check**: Run `gt mail drain` only. Skip individual message processing unless drain reports unprocessed HELP or RECOVERED_BEAD messages.
 - **orphan-process-cleanup**: SKIP.
 - **test-pollution-cleanup**: SKIP.
@@ -72,7 +109,7 @@ When `await-signal` outputs `EFFORT: full`, run all steps thoroughly (normal mod
 
 The goal: idle cycles should burn ~10% of the tokens a full patrol uses."""
 formula = "mol-deacon-patrol"
-version = 16
+version = 17
 
 [vars]
 [vars.wisp_type]
@@ -112,9 +149,51 @@ Deacon mid-cycle.
 > by resuming BEFORE checking pause state — do not repeat it."""
 
 [[steps]]
+id = "pane-owner-check"
+title = "Verify pane ownership before mutating town state"
+needs = ["heartbeat"]
+description = """
+Confirm this session still owns the tmux pane generation it was born in
+before doing any town mutation (hq-c4k9 — wires the `gt pane-owner` guard
+into the patrol; see the Pane-Owner Guard section in the formula preamble).
+
+```bash
+gt pane-owner
+```
+
+Handle the exit code:
+
+- **0 (owner)** — proceed to inbox-check.
+- **2 (unknown)** — FAIL OPEN: log "pane-owner: unknown — proceeding" and
+  continue the cycle. NEVER stand down on an undeterminable verdict; a tmux
+  or serve hiccup must not freeze the town.
+- **1 (superseded/paneless)** — STAND DOWN. Another generation owns this
+  pane (the pane was respawned and a fresh session took the role), or this
+  session is a paneless echo-wake orphan. Any mutation you make from here
+  races the fresh generation: double-burned patrol wisps, double-dispatched
+  work, eaten handoff mail (hq-ccc ghost-race family).
+
+**Stand-down protocol (exit 1):**
+1. Run NO further steps this cycle — especially no town mutations: no
+   bd/gate/convoy closes, no wisp ops, no compact, no sling/dispatch.
+2. Do NOT run `gt patrol report` and do NOT hand off. The patrol wisp chain
+   belongs to the session that owns the pane now; closing/creating wisps
+   from here double-burns the chain.
+3. Do NOT send mail or nudge (orphan noise).
+4. Log "pane-owner: superseded/paneless — standing down, exiting" (patrol
+   log / cycle notes) and end the turn. Session cleanup is the daemon-side
+   reaper's job (handoff-reap, c420cd8e); the stuck-agent detector is the
+   backstop if the pane itself is gone.
+
+This check is cheap (one tmux query + serve session list) and runs EVERY
+cycle, abbreviated mode included — a superseded session must not mutate
+anything, even in an idle cycle.
+"""
+
+[[steps]]
 id = "inbox-check"
 title = "Handle callbacks from agents"
-needs = ["heartbeat"]
+needs = ["heartbeat", "pane-owner-check"]
 description = """
 First, preview CLOSED wisp cleanup from previous cycles (NON-DESTRUCTIVE preview only):
 ```bash
@@ -366,6 +445,11 @@ needs = ["inbox-check"]
 description = """
 Evaluate pending async gates.
 
+> **PANE-OWNER RE-CHECK (hq-c4k9):** run `gt pane-owner` before the mutating
+> commands in this step (`bd gate close`). Exit 0/2 → proceed. Exit 1 → stand
+> down per the pane-owner-check step protocol (no mutations, no patrol report,
+> no handoff, no mail).
+
 Gates are async coordination primitives that block until conditions are met.
 The Deacon is responsible for monitoring gates and closing them when ready.
 
@@ -394,6 +478,11 @@ title = "Dispatch molecules with resolved gates"
 needs = ["gate-evaluation"]
 description = """
 Find molecules blocked on gates that have now closed and dispatch them.
+
+> **PANE-OWNER RE-CHECK (hq-c4k9):** run `gt pane-owner` before the `gt sling`
+> commands below. Exit 0/2 → proceed. Exit 1 → stand down per the
+> pane-owner-check step protocol (no sling/dispatch, no patrol report, no
+> handoff, no mail).
 
 This completes the async resume cycle without explicit waiter tracking.
 The molecule state IS the waiter - patrol discovers reality each cycle.
@@ -437,6 +526,11 @@ title = "Check convoy completion"
 needs = ["inbox-check"]
 description = """
 Check convoy completion status.
+
+> **PANE-OWNER RE-CHECK (hq-c4k9):** run `gt pane-owner` before `gt convoy check`
+> (it auto-closes convoys — a bd close). Exit 0/2 → proceed. Exit 1 → stand down
+> per the pane-owner-check step protocol (no convoy closes, no patrol report, no
+> handoff, no mail).
 
 Convoys are coordination beads that track multiple issues across rigs. When all tracked issues close, the convoy auto-closes.
 
@@ -677,6 +771,12 @@ title = "Run Dolt data-plane health check"
 needs = ["health-scan"]
 description = """
 Run `gt health --json` to inspect the Dolt data plane and flag anomalies.
+
+> **PANE-OWNER RE-CHECK (hq-c4k9):** run `gt pane-owner` before the mutating
+> commands in this step (`gt dog dispatch`, `gt dolt kill-imposters`,
+> `gt dolt cleanup`). Exit 0/2 → proceed. Exit 1 → stand down per the
+> pane-owner-check step protocol (no dispatch/kills, no patrol report, no
+> handoff, no mail).
 
 This step surfaces problems that individual patrol steps won't catch:
 commit bloat (compactor dog may have failed), stale backups (backup dog
@@ -936,6 +1036,11 @@ needs = ["dog-health-check"]
 description = """
 **DETECT ONLY** - Check for orphaned state and dispatch to dog if found.
 
+> **PANE-OWNER RE-CHECK (hq-c4k9):** run `gt pane-owner` before the `gt sling`
+> command below. Exit 0/2 → proceed. Exit 1 → stand down per the
+> pane-owner-check step protocol (no sling/dispatch, no patrol report, no
+> handoff, no mail).
+
 **Step 1: Quick orphan scan**
 ```bash
 # Check for in_progress issues with dead assignees
@@ -967,6 +1072,11 @@ title = "Detect cleanup needs"
 needs = ["orphan-check"]
 description = """
 **DETECT ONLY** - Check if cleanup is needed and dispatch to dog.
+
+> **PANE-OWNER RE-CHECK (hq-c4k9):** run `gt pane-owner` before the `gt sling`
+> command below. Exit 0/2 → proceed. Exit 1 → stand down per the
+> pane-owner-check step protocol (no sling/dispatch, no patrol report, no
+> handoff, no mail).
 
 **Step 1: Quick cleanup check (avoid gt doctor -v — takes 60s, blocks patrol)**
 ```bash
@@ -1003,6 +1113,11 @@ needs = ["session-gc"]
 description = """
 Run TTL-based wisp compaction to manage storage growth.
 
+> **PANE-OWNER RE-CHECK (hq-c4k9):** run `gt pane-owner` before `gt compact`
+> (wisp ops: deletes/promotes wisps). Exit 0/2 → proceed. Exit 1 → stand down
+> per the pane-owner-check step protocol (no wisp ops, no patrol report, no
+> handoff, no mail).
+
 **Step 1: Preview compaction scope**
 ```bash
 gt compact --dry-run --json
@@ -1037,6 +1152,11 @@ title = "Send compaction digest report"
 needs = ["wisp-compact"]
 description = """
 Generate and send the daily compaction digest.
+
+> **PANE-OWNER RE-CHECK (hq-c4k9):** run `gt pane-owner` before `gt compact report`
+> (it runs compaction — wisp ops — and creates the audit bead). Exit 0/2 →
+> proceed. Exit 1 → stand down per the pane-owner-check step protocol (no wisp
+> ops, no patrol report, no handoff, no mail).
 
 **Step 1: Send daily digest (idempotent — safe to run every cycle)**
 ```bash
@@ -1094,6 +1214,11 @@ title = "Aggregate daily patrol digests"
 needs = ["costs-digest"]
 description = """
 **DAILY DIGEST** - Aggregate yesterday's patrol cycle digests.
+
+> **PANE-OWNER RE-CHECK (hq-c4k9):** run `gt pane-owner` before `gt patrol digest`
+> (wisp/bead ops: creates the report bead, deletes source digests). Exit 0/2 →
+> proceed. Exit 1 → stand down per the pane-owner-check step protocol (no wisp
+> ops, no patrol report, no handoff, no mail).
 
 Patrol cycles (Deacon, Witness, Refinery) create ephemeral per-cycle digests
 to avoid JSONL pollution. This step aggregates them into a single permanent
@@ -1218,6 +1343,13 @@ needs = ["context-check"]
 description = """
 End of patrol cycle decision.
 
+> **PANE-OWNER RE-CHECK (hq-c4k9):** run `gt pane-owner` before `gt patrol report`
+> and `gt handoff` below. `gt patrol report` closes the current patrol wisp and
+> creates the next one — a wisp-chain mutation that a superseded session must
+> NOT perform (it double-burns the chain the fresh generation owns). Exit 0/2 →
+> proceed. Exit 1 → stand down per the pane-owner-check step protocol: no
+> patrol report, no wisp ops, no handoff, no mail — just end the turn.
+
 **If context LOW** (can continue patrolling):
 
 Refresh the heartbeat again immediately before the long idle wait:
@@ -1268,6 +1400,7 @@ After await-signal returns, check the EFFORT directive in the output:
 
 **If `EFFORT: reduced`** — Run ABBREVIATED patrol:
 - heartbeat: ALWAYS run
+- pane-owner-check: ALWAYS run
 - inbox-check: Quick drain only, skip individual messages unless HELP/RECOVERED_BEAD
 - orphan-process-cleanup through fire-notifications: SKIP all
 - heartbeat-mid: SKIP
@@ -1290,7 +1423,7 @@ After await-signal returns (either by signal or timeout):
 gt patrol report --summary "<brief summary>" \
   --steps "heartbeat:OK,inbox-check:OK,orphan-process-cleanup:SKIP,..."
 ```
-The --steps flag is REQUIRED. List ALL 26 steps with their actual status.
+The --steps flag is REQUIRED. List ALL 27 steps with their actual status.
 Steps you executed get OK, steps you skipped get SKIP.
 This closes the current patrol wisp and automatically creates a new one.
 4. Hand off immediately so a fresh Deacon session picks up the newly-created

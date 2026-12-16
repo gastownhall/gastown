@@ -67,7 +67,7 @@ patrol anchors: 4 recovery actions + rival-wisp spawns, hq-53e family).
 The report step's census-integrity check is the regression tripwire for
 the binary's hooked exclusion."""
 formula = "mol-dog-reaper"
-version = 4
+version = 5
 
 [squash]
 trigger = "on_complete"
@@ -75,8 +75,39 @@ template_type = "work"
 include_metrics = true
 
 [[steps]]
+id = "pane-owner-check"
+title = "Verify pane ownership before mutating town state"
+description = """
+Confirm this dog session still owns the tmux pane generation it was born in
+before doing any town mutation (hq-c4k9 — wires the `gt pane-owner` guard
+into the dog formulas).
+
+```bash
+gt pane-owner
+```
+
+Handle the exit code:
+
+- **0 (owner)** — proceed to scan.
+- **2 (unknown)** — FAIL OPEN: log "pane-owner: unknown — proceeding" and
+  continue. NEVER stand down on an undeterminable verdict.
+- **1 (superseded/paneless)** — STAND DOWN. This session is a paneless
+  echo-wake orphan, or its pane generation was replaced and a fresh dog
+  session owns the work (hq-ccc ghost-race family).
+
+**Stand-down protocol (exit 1):**
+1. Run NO reaper steps — no reap, no purge, no auto-close, no convoy check.
+2. Do NOT run `gt dog done` — it clears the dog's work state and terminates
+   the tmux session, which may now belong to the fresh generation.
+3. Do NOT send mail or escalate (orphan noise).
+4. Log "pane-owner: superseded/paneless — standing down, exiting" and end
+   the turn. Deacon/daemon stuck-detection is the backstop for re-dispatch.
+"""
+
+[[steps]]
 id = "scan"
 title = "Scan databases for reaper candidates"
+needs = ["pane-owner-check"]
 description = """
 Discover databases and count candidates for each operation.
 
