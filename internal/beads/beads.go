@@ -1520,11 +1520,54 @@ func (b *Beads) ReadyForMol(moleculeID string) ([]*Issue, error) {
 		return nil, err
 	}
 
-	var issues []*Issue
-	if err := json.Unmarshal(out, &issues); err != nil {
+	return parseReadyForMolOutput(out)
+}
+
+// parseReadyForMolOutput parses 'bd ready --mol <id> --json' output into the
+// ready step issues, tolerant of both output shapes (hq-pn3k):
+//
+//   - bd 1.0.x+ emits a MoleculeReadyOutput object:
+//     {molecule_id, molecule_title, total_steps, ready_steps, schema_version,
+//     steps: [{issue: {...}, parallel_info, parallel_group}], parallel_groups}
+//     where steps may be null when nothing is ready.
+//   - Legacy bd emitted a bare []*Issue array.
+//
+// The shape is detected by the first non-whitespace byte; both poured-phase
+// and wisp-phase molecules go through the same bd code path and emit the same
+// object shape.
+func parseReadyForMolOutput(out []byte) ([]*Issue, error) {
+	trimmed := bytes.TrimSpace(out)
+	if len(trimmed) == 0 {
+		return nil, nil
+	}
+
+	if trimmed[0] == '[' {
+		// Legacy shape: bare array of issues.
+		var issues []*Issue
+		if err := json.Unmarshal(trimmed, &issues); err != nil {
+			return nil, fmt.Errorf("parsing bd ready --mol output: %w", err)
+		}
+		return issues, nil
+	}
+
+	// Current shape: MoleculeReadyOutput object with steps[].issue.
+	var molReady struct {
+		Steps []struct {
+			Issue Issue `json:"issue"`
+		} `json:"steps"`
+	}
+	if err := json.Unmarshal(trimmed, &molReady); err != nil {
 		return nil, fmt.Errorf("parsing bd ready --mol output: %w", err)
 	}
 
+	issues := make([]*Issue, 0, len(molReady.Steps))
+	for i := range molReady.Steps {
+		if molReady.Steps[i].Issue.ID == "" {
+			continue // skip null/empty issue entries
+		}
+		issue := molReady.Steps[i].Issue
+		issues = append(issues, &issue)
+	}
 	return issues, nil
 }
 
