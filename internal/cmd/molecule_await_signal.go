@@ -19,12 +19,14 @@ import (
 )
 
 var (
-	awaitSignalTimeout     string
-	awaitSignalBackoffBase string
-	awaitSignalBackoffMult int
-	awaitSignalBackoffMax  string
-	awaitSignalQuiet       bool
-	awaitSignalAgentBead   string
+	awaitSignalTimeout       string
+	awaitSignalBackoffBase   string
+	awaitSignalBackoffMult   int
+	awaitSignalBackoffMax    string
+	awaitSignalQuiet         bool
+	awaitSignalAgentBead     string
+	awaitSignalRecipient     string
+	awaitSignalRecipientOnly bool
 )
 
 var moleculeAwaitSignalCmd = &cobra.Command{
@@ -50,6 +52,23 @@ The idle_cycles value is read from the agent bead's "idle" label, enabling
 exponential backoff that persists across invocations. When a signal is
 received, the caller should reset idle:0 on the agent bead.
 
+RECIPIENT ROUTING:
+Events on the shared stream may carry a first-class recipient (the session
+the event is addressed to, conventionally a tmux session name). await-signal
+knows its own identity from --recipient or the pane's GT_SESSION env var:
+
+  - Default (inclusive): wake on broadcast events (no recipient) AND events
+    addressed to this waiter. Events addressed to other sessions are skipped.
+    With no recipient resolvable, behaves as a pure broadcast watcher
+    (legacy behavior).
+  - --recipient-only (strict): wake ONLY on events addressed to this waiter;
+    broadcast events are ignored. Requires a recipient identity. This is the
+    orphan-safe mode: a session that cannot identify itself can never match,
+    so it cannot self-wake on town-wide activity.
+
+Unparseable event lines always wake (fail open — a malformed line must never
+freeze the town).
+
 EXIT CODES:
   0 - Signal received or timeout (check output for which)
   1 - Error opening events file
@@ -67,6 +86,12 @@ EXAMPLES:
 
   # On timeout, the agent bead's idle:N label is auto-incremented
   # On signal, caller should reset: gt agents state gt-gastown-witness --set idle=0
+
+  # Recipient-routed wake (identity auto-detected from GT_SESSION in a pane)
+  gt mol step await-signal --timeout 60s
+
+  # Explicit recipient, strict mode: only events addressed to this session
+  gt mol step await-signal --recipient hq-dog-alpha --recipient-only --timeout 60s
 
   # Quiet mode (no output, for scripting)
   gt mol await-signal --timeout 30s --quiet`,
@@ -106,6 +131,10 @@ func init() {
 		"Agent bead ID for tracking idle cycles (reads/writes idle:N label)")
 	moleculeAwaitSignalCmd.Flags().BoolVar(&awaitSignalQuiet, "quiet", false,
 		"Suppress output (for scripting)")
+	moleculeAwaitSignalCmd.Flags().StringVar(&awaitSignalRecipient, "recipient", "",
+		"Recipient identity for this waiter (default: $GT_SESSION; empty = broadcast watcher)")
+	moleculeAwaitSignalCmd.Flags().BoolVar(&awaitSignalRecipientOnly, "recipient-only", false,
+		"Strict mode: wake only on events addressed to this recipient (ignores broadcasts)")
 	moleculeAwaitSignalCmd.Flags().BoolVar(&moleculeJSON, "json", false,
 		"Output as JSON")
 
@@ -124,6 +153,10 @@ func init() {
 		"Agent bead ID for tracking idle cycles (reads/writes idle:N label)")
 	moleculeAwaitSignalShortcutCmd.Flags().BoolVar(&awaitSignalQuiet, "quiet", false,
 		"Suppress output (for scripting)")
+	moleculeAwaitSignalShortcutCmd.Flags().StringVar(&awaitSignalRecipient, "recipient", "",
+		"Recipient identity for this waiter (default: $GT_SESSION; empty = broadcast watcher)")
+	moleculeAwaitSignalShortcutCmd.Flags().BoolVar(&awaitSignalRecipientOnly, "recipient-only", false,
+		"Strict mode: wake only on events addressed to this recipient (ignores broadcasts)")
 	moleculeAwaitSignalShortcutCmd.Flags().BoolVar(&moleculeJSON, "json", false,
 		"Output as JSON")
 
@@ -132,6 +165,13 @@ func init() {
 }
 
 func runMoleculeAwaitSignal(cmd *cobra.Command, args []string) error {
+	// Resolve recipient routing for this waiter (flag overrides $GT_SESSION).
+	// Validated first so a misconfigured strict wait fails before any I/O.
+	filter, err := newAwaitRecipientFilter(awaitSignalRecipient, awaitSignalRecipientOnly)
+	if err != nil {
+		return err
+	}
+
 	// Find beads directory (rig-local for bead operations)
 	beadsDir, err := resolveAgentTrackingBeadsDir()
 	if err != nil {
@@ -204,15 +244,19 @@ func runMoleculeAwaitSignal(cmd *cobra.Command, args []string) error {
 	}
 
 	if !awaitSignalQuiet && !moleculeJSON {
+		recipientHint := ""
+		if filter.recipient != "" {
+			recipientHint = fmt.Sprintf(", recipient: %s (%s)", filter.recipient, filter.modeLabel())
+		}
 		if resumed {
-			fmt.Printf("%s Resuming backoff (remaining: %v, idle: %d)...\n",
-				style.Dim.Render("⏳"), timeout.Round(time.Second), idleCycles)
+			fmt.Printf("%s Resuming backoff (remaining: %v, idle: %d)%s...\n",
+				style.Dim.Render("⏳"), timeout.Round(time.Second), idleCycles, recipientHint)
 		} else if awaitSignalAgentBead != "" {
-			fmt.Printf("%s Awaiting signal (timeout: %v, idle: %d)...\n",
-				style.Dim.Render("⏳"), timeout, idleCycles)
+			fmt.Printf("%s Awaiting signal (timeout: %v, idle: %d)%s...\n",
+				style.Dim.Render("⏳"), timeout, idleCycles, recipientHint)
 		} else {
-			fmt.Printf("%s Awaiting signal (timeout: %v)...\n",
-				style.Dim.Render("⏳"), timeout)
+			fmt.Printf("%s Awaiting signal (timeout: %v)%s...\n",
+				style.Dim.Render("⏳"), timeout, recipientHint)
 		}
 	}
 
@@ -222,7 +266,7 @@ func runMoleculeAwaitSignal(cmd *cobra.Command, args []string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 
-	result, err := waitForActivitySignal(ctx, townRoot)
+	result, err := waitForActivitySignal(ctx, townRoot, filter)
 	if err != nil {
 		return fmt.Errorf("feed subscription failed: %w", err)
 	}
@@ -359,17 +403,79 @@ func calculateEffectiveTimeout(idleCycles int) (time.Duration, error) {
 	return time.ParseDuration(awaitSignalTimeout)
 }
 
+// awaitRecipientFilter decides which appended event lines wake this waiter.
+//
+// Zero value = legacy broadcast watcher (no identity, no filtering): wakes
+// on every new line. This is also the fallback for paneless processes
+// (orphan server-side sessions, scripts) that cannot identify themselves.
+type awaitRecipientFilter struct {
+	recipient     string // resolved identity; "" = none
+	recipientOnly bool   // strict: ignore broadcasts, wake only on addressed events
+}
+
+// newAwaitRecipientFilter resolves the waiter identity (explicit flag
+// overrides the GT_SESSION env var set in Gas Town panes) and validates the
+// strict-mode combination. Strict mode without an identity would mean "wake
+// on nothing" — a silent footgun — so it is rejected at startup instead.
+func newAwaitRecipientFilter(explicit string, recipientOnly bool) (awaitRecipientFilter, error) {
+	recipient := strings.TrimSpace(explicit)
+	if recipient == "" {
+		recipient = strings.TrimSpace(os.Getenv("GT_SESSION"))
+	}
+	if recipient != "" {
+		if err := events.ValidateRecipient(recipient); err != nil {
+			return awaitRecipientFilter{}, fmt.Errorf("invalid recipient: %w", err)
+		}
+	}
+	if recipientOnly && recipient == "" {
+		return awaitRecipientFilter{}, fmt.Errorf(
+			"--recipient-only requires a recipient identity: pass --recipient <session> or run inside a Gas Town pane (GT_SESSION set)")
+	}
+	return awaitRecipientFilter{recipient: recipient, recipientOnly: recipientOnly}, nil
+}
+
+// modeLabel describes the filter for human output.
+func (f awaitRecipientFilter) modeLabel() string {
+	if f.recipient == "" {
+		return "broadcast watcher"
+	}
+	if f.recipientOnly {
+		return "strict"
+	}
+	return "inclusive"
+}
+
+// wakesOn reports whether an appended event line should wake this waiter.
+//
+// Fail-open policy: lines that cannot be parsed are treated as broadcast
+// (wake) — a malformed line must never freeze the town. Broadcast handling
+// is a policy decision: inclusive mode wakes on broadcasts, strict mode
+// (--recipient-only) ignores them.
+func (f awaitRecipientFilter) wakesOn(line string) bool {
+	if f.recipient == "" && !f.recipientOnly {
+		return true // no identity, no filtering: legacy broadcast behavior
+	}
+	var ev events.Event
+	if err := json.Unmarshal([]byte(line), &ev); err != nil {
+		return true // fail open
+	}
+	if strings.TrimSpace(ev.Recipient) == "" {
+		return !f.recipientOnly // broadcast
+	}
+	return events.RecipientMatches(ev.Recipient, f.recipient)
+}
+
 // waitForActivitySignal tails the events file for new activity.
 // townRoot is the Gas Town workspace root; the events file is at
-// <townRoot>/.events.jsonl. Returns immediately when a new event line is
-// appended, or when context is canceled.
-func waitForActivitySignal(ctx context.Context, townRoot string) (*AwaitSignalResult, error) {
-	return waitForEventsFile(ctx, filepath.Join(townRoot, events.EventsFile))
+// <townRoot>/.events.jsonl. Returns immediately when a new event line that
+// passes the recipient filter is appended, or when context is canceled.
+func waitForActivitySignal(ctx context.Context, townRoot string, filter awaitRecipientFilter) (*AwaitSignalResult, error) {
+	return waitForEventsFile(ctx, filepath.Join(townRoot, events.EventsFile), filter)
 }
 
 // waitForEventsFile tails the events file for new lines.
 // This replaces the former bd activity --follow subprocess approach.
-func waitForEventsFile(ctx context.Context, eventsPath string) (*AwaitSignalResult, error) {
+func waitForEventsFile(ctx context.Context, eventsPath string, filter awaitRecipientFilter) (*AwaitSignalResult, error) {
 
 	f, err := os.OpenFile(eventsPath, os.O_RDONLY|os.O_CREATE, 0644)
 	if err != nil {
@@ -398,9 +504,14 @@ func waitForEventsFile(ctx context.Context, eventsPath string) (*AwaitSignalResu
 		case <-ticker.C:
 			line, err := reader.ReadString('\n')
 			if err == nil && line != "" {
+				trimmed := strings.TrimRight(line, "\n")
+				if !filter.wakesOn(trimmed) {
+					// Event addressed to another session — keep waiting.
+					continue
+				}
 				return &AwaitSignalResult{
 					Reason: "signal",
-					Signal: strings.TrimRight(line, "\n"),
+					Signal: trimmed,
 				}, nil
 			}
 			// io.EOF means no new data yet — keep polling

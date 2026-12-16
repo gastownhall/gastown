@@ -2,6 +2,23 @@
 //
 // Events are written to ~/gt/.events.jsonl (raw audit log) and later
 // curated by the feed daemon into ~/.feed.jsonl (user-facing).
+//
+// # Recipient routing
+//
+// The events file is a shared broadcast stream: every waiter watching it
+// (e.g. "gt mol await-signal") wakes on any appended line. Events MAY carry
+// a first-class Recipient that names the session the event is addressed to
+// (conventionally the recipient's tmux session name, matching $GT_SESSION).
+//
+//   - Recipient == "" (the default): broadcast — wakes every watcher.
+//   - Recipient set: targeted — only waiters whose identity matches the
+//     recipient should act on it (see RecipientMatches).
+//
+// The recipient field is advisory routing metadata on the same audit stream;
+// feed curators, seance, and TUI readers ignore it. Producers use LogTo /
+// LogFeedTo to address an event; consumers filter in waitForEventsFile.
+// Wire compatibility is preserved: the field is omitempty and older readers
+// tolerate its absence (and newer readers tolerate its presence).
 package events
 
 import (
@@ -9,6 +26,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/gofrs/flock"
@@ -21,8 +39,48 @@ type Event struct {
 	Source     string                 `json:"source"`
 	Type       string                 `json:"type"`
 	Actor      string                 `json:"actor"`
+	Recipient  string                 `json:"recipient,omitempty"` // addressed session; empty = broadcast
 	Payload    map[string]interface{} `json:"payload,omitempty"`
 	Visibility string                 `json:"visibility"`
+}
+
+// maxRecipientLen caps recipient identifiers so a malformed producer cannot
+// write unbounded routing metadata into the shared stream.
+const maxRecipientLen = 256
+
+// ValidateRecipient checks that a recipient identifier is safe to embed in
+// an event. Empty/whitespace-only, over-long, or newline-bearing values are
+// rejected (newline-bearing values would corrupt line-oriented tooling even
+// though JSON escaping keeps the file structurally valid).
+func ValidateRecipient(recipient string) error {
+	r := strings.TrimSpace(recipient)
+	if r == "" {
+		return fmt.Errorf("recipient must not be empty")
+	}
+	if len(r) > maxRecipientLen {
+		return fmt.Errorf("recipient too long (max %d characters)", maxRecipientLen)
+	}
+	if strings.ContainsAny(r, "\r\n") {
+		return fmt.Errorf("recipient must not contain newlines")
+	}
+	return nil
+}
+
+// RecipientMatches reports whether an event's recipient field addresses the
+// given waiter identity. Both sides are trimmed and the comparison is
+// case-insensitive (session names are canonically lowercase, but producers
+// and operators may not agree on case).
+//
+// An empty eventRecipient means the event is a broadcast: it addresses no
+// specific waiter and RecipientMatches returns false — broadcast wake policy
+// (inclusive vs. strict) is the caller's decision, not this helper's.
+func RecipientMatches(eventRecipient, waiter string) bool {
+	e := strings.TrimSpace(eventRecipient)
+	w := strings.TrimSpace(waiter)
+	if e == "" || w == "" {
+		return false
+	}
+	return strings.EqualFold(e, w)
 }
 
 // Visibility levels for events.
@@ -108,6 +166,34 @@ func LogFeed(eventType, actor string, payload map[string]interface{}) error {
 // LogAudit is a convenience wrapper for audit-only events.
 func LogAudit(eventType, actor string, payload map[string]interface{}) error {
 	return Log(eventType, actor, payload, VisibilityAudit)
+}
+
+// LogTo writes an event addressed to a specific recipient (first-class
+// recipient routing). The recipient names the intended consuming session —
+// conventionally its tmux session name ($GT_SESSION) — so recipient-aware
+// waiters can ignore the event unless it is theirs.
+//
+// An empty recipient is rejected: use Log for broadcast events. This keeps
+// "addressed" and "broadcast" unambiguous on the wire.
+func LogTo(recipient, eventType, actor string, payload map[string]interface{}, visibility string) error {
+	if err := ValidateRecipient(recipient); err != nil {
+		return fmt.Errorf("logging %s event: invalid recipient: %w", eventType, err)
+	}
+	event := Event{
+		Timestamp:  time.Now().UTC().Format(time.RFC3339),
+		Source:     "gt",
+		Type:       eventType,
+		Actor:      actor,
+		Recipient:  strings.TrimSpace(recipient),
+		Payload:    payload,
+		Visibility: visibility,
+	}
+	return write(event)
+}
+
+// LogFeedTo is a convenience wrapper for feed-visible targeted events.
+func LogFeedTo(recipient, eventType, actor string, payload map[string]interface{}) error {
+	return LogTo(recipient, eventType, actor, payload, VisibilityFeed)
 }
 
 // write appends an event to the events file.

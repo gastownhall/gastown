@@ -740,6 +740,11 @@ structured data; no need to scrape terminal
 **Code**:
 - `internal/events/events.go` — `Log()` (line ~85), `LogFeed()` (line ~98),
   `LogAudit()` (line ~103): append to `.events.jsonl` with flock
+- `LogTo()` / `LogFeedTo()`: recipient-routed events — the event carries a
+  `recipient` field (conventionally the target's tmux session name) so
+  recipient-aware waiters (`gt mol await-signal --recipient` / `$GT_SESSION`,
+  optionally `--recipient-only`) can ignore events addressed to other
+  sessions. Empty recipient = broadcast (legacy behavior).
 - Event types (lines ~36-77): sling, handoff, done, hook, unhook, spawn, kill,
   boot, halt, session_start, session_end, session_death, mass_death,
   patrol_*, merge_*, scheduler_*

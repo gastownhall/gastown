@@ -23,6 +23,7 @@ var (
 	activityIssue     string
 	activityTo        string
 	activityCount     int
+	activityRecipient string
 )
 
 var activityCmd = &cobra.Command{
@@ -59,13 +60,16 @@ Common options:
   --actor    Who is emitting the event (e.g., greenplace/witness)
   --rig      Which rig the event is about
   --message  Human-readable message
+  --recipient  Address the event to a specific session (recipient routing);
+               omit for a broadcast that wakes all watchers
 
 Examples:
   gt activity emit patrol_started --rig greenplace --count 3
   gt activity emit polecat_checked --rig greenplace --polecat Toast --status working --issue gp-xyz
   gt activity emit polecat_nudged --rig greenplace --polecat Toast --reason "idle for 10 minutes"
   gt activity emit escalation_sent --rig greenplace --target Toast --to mayor --reason "unresponsive"
-  gt activity emit patrol_complete --rig greenplace --count 3 --message "All polecats healthy"`,
+  gt activity emit patrol_complete --rig greenplace --count 3 --message "All polecats healthy"
+  gt activity emit nudge --recipient hq-dog-alpha --actor deacon --message "check hook"`,
 	Args: cobra.ExactArgs(1),
 	RunE: runActivityEmit,
 }
@@ -82,6 +86,8 @@ func init() {
 	activityEmitCmd.Flags().StringVar(&activityIssue, "issue", "", "Issue ID (for polecat_checked)")
 	activityEmitCmd.Flags().StringVar(&activityTo, "to", "", "Escalation target (for escalation_sent: mayor, deacon)")
 	activityEmitCmd.Flags().IntVar(&activityCount, "count", 0, "Polecat count (for patrol events)")
+	activityEmitCmd.Flags().StringVar(&activityRecipient, "recipient", "",
+		"Address the event to a session (recipient routing; default: broadcast to all watchers)")
 
 	activityCmd.AddCommand(activityEmitCmd)
 	rootCmd.AddCommand(activityCmd)
@@ -181,15 +187,24 @@ func runActivityEmit(cmd *cobra.Command, args []string) error {
 		}
 	}
 
-	// Emit the event
-	if err := events.LogFeed(eventType, actor, payload); err != nil {
-		return fmt.Errorf("emitting event: %w", err)
+	// Emit the event (targeted when --recipient is given, broadcast otherwise)
+	if activityRecipient != "" {
+		if err := events.LogFeedTo(activityRecipient, eventType, actor, payload); err != nil {
+			return fmt.Errorf("emitting event: %w", err)
+		}
+	} else {
+		if err := events.LogFeed(eventType, actor, payload); err != nil {
+			return fmt.Errorf("emitting event: %w", err)
+		}
 	}
 
 	// Print confirmation
 	payloadJSON, _ := json.Marshal(payload)
 	fmt.Printf("%s Emitted %s event\n", style.Success.Render("✓"), style.Bold.Render(eventType))
 	fmt.Printf("  Actor:   %s\n", actor)
+	if activityRecipient != "" {
+		fmt.Printf("  To:      %s\n", activityRecipient)
+	}
 	fmt.Printf("  Payload: %s\n", string(payloadJSON))
 
 	return nil

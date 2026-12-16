@@ -144,7 +144,7 @@ func TestWaitForEventsFile_MissingFile(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
 	defer cancel()
 
-	result, err := waitForEventsFile(ctx, filepath.Join(t.TempDir(), "nonexistent.jsonl"))
+	result, err := waitForEventsFile(ctx, filepath.Join(t.TempDir(), "nonexistent.jsonl"), awaitRecipientFilter{})
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -163,7 +163,7 @@ func TestWaitForEventsFile_Timeout(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
 	defer cancel()
 
-	result, err := waitForEventsFile(ctx, eventsPath)
+	result, err := waitForEventsFile(ctx, eventsPath, awaitRecipientFilter{})
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -194,7 +194,7 @@ func TestWaitForEventsFile_Signal(t *testing.T) {
 		_, _ = f.WriteString(`{"ts":"new","type":"sling","actor":"test"}` + "\n")
 	}()
 
-	result, err := waitForEventsFile(ctx, eventsPath)
+	result, err := waitForEventsFile(ctx, eventsPath, awaitRecipientFilter{})
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -229,13 +229,240 @@ func TestWaitForActivitySignal_PathWiring(t *testing.T) {
 		_, _ = f.WriteString(`{"ts":"new","type":"sling"}` + "\n")
 	}()
 
-	result, err := waitForActivitySignal(ctx, townRoot)
+	result, err := waitForActivitySignal(ctx, townRoot, awaitRecipientFilter{})
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
 	if result.Reason != "signal" {
 		t.Errorf("expected reason 'signal', got %q", result.Reason)
 	}
+}
+
+func TestNewAwaitRecipientFilter(t *testing.T) {
+	tests := []struct {
+		name          string
+		explicit      string
+		envSession    string // value for GT_SESSION ("" = unset)
+		recipientOnly bool
+		wantRecipient string
+		wantErr       bool
+	}{
+		{
+			name:          "no identity: legacy broadcast watcher",
+			explicit:      "",
+			envSession:    "",
+			wantRecipient: "",
+		},
+		{
+			name:          "explicit flag wins",
+			explicit:      "hq-dog-alpha",
+			envSession:    "hq-deacon",
+			wantRecipient: "hq-dog-alpha",
+		},
+		{
+			name:          "falls back to GT_SESSION",
+			explicit:      "",
+			envSession:    "hq-deacon",
+			wantRecipient: "hq-deacon",
+		},
+		{
+			name:          "identity is trimmed",
+			explicit:      "  hq-dog-alpha  ",
+			envSession:    "",
+			wantRecipient: "hq-dog-alpha",
+		},
+		{
+			name:          "whitespace-only GT_SESSION is not an identity",
+			explicit:      "",
+			envSession:    "   ",
+			wantRecipient: "",
+		},
+		{
+			name:          "strict mode without identity is rejected",
+			explicit:      "",
+			envSession:    "",
+			recipientOnly: true,
+			wantErr:       true,
+		},
+		{
+			name:          "strict mode with identity is fine",
+			explicit:      "hq-dog-alpha",
+			envSession:    "",
+			recipientOnly: true,
+			wantRecipient: "hq-dog-alpha",
+		},
+		{
+			name:          "invalid recipient (newline) is rejected",
+			explicit:      "hq-dog\nalpha",
+			envSession:    "",
+			wantErr:       true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if tt.envSession == "" {
+				// Ensure GT_SESSION is unset for this case.
+				t.Setenv("GT_SESSION", "")
+			} else {
+				t.Setenv("GT_SESSION", tt.envSession)
+			}
+
+			got, err := newAwaitRecipientFilter(tt.explicit, tt.recipientOnly)
+			if (err != nil) != tt.wantErr {
+				t.Fatalf("newAwaitRecipientFilter() error = %v, wantErr %v", err, tt.wantErr)
+			}
+			if tt.wantErr {
+				return
+			}
+			if got.recipient != tt.wantRecipient {
+				t.Errorf("recipient = %q, want %q", got.recipient, tt.wantRecipient)
+			}
+			if got.recipientOnly != tt.recipientOnly {
+				t.Errorf("recipientOnly = %v, want %v", got.recipientOnly, tt.recipientOnly)
+			}
+		})
+	}
+}
+
+func TestAwaitRecipientFilterWakesOn(t *testing.T) {
+	const (
+		broadcast    = `{"ts":"2026-01-01","type":"sling","actor":"deacon"}`
+		toSelf       = `{"ts":"2026-01-01","type":"nudge","recipient":"hq-dog-alpha","actor":"deacon"}`
+		toOther      = `{"ts":"2026-01-01","type":"nudge","recipient":"hq-deacon","actor":"deacon"}`
+		malformed    = `{"ts":"2026-01-01","type":"nudge","recipient":`
+		notJSON      = `not an event at all`
+		emptyRecipFn = `{"ts":"2026-01-01","type":"nudge","recipient":"   ","actor":"deacon"}`
+	)
+
+	tests := []struct {
+		name   string
+		filter awaitRecipientFilter
+		line   string
+		want   bool
+	}{
+		// Legacy filter (no identity): wakes on everything, fail open.
+		{name: "legacy: broadcast", filter: awaitRecipientFilter{}, line: broadcast, want: true},
+		{name: "legacy: addressed to self", filter: awaitRecipientFilter{}, line: toSelf, want: true},
+		{name: "legacy: addressed to other", filter: awaitRecipientFilter{}, line: toOther, want: true},
+		{name: "legacy: malformed", filter: awaitRecipientFilter{}, line: malformed, want: true},
+
+		// Inclusive filter with identity: broadcast + self-addressed wake.
+		{name: "inclusive: broadcast wakes", filter: awaitRecipientFilter{recipient: "hq-dog-alpha"}, line: broadcast, want: true},
+		{name: "inclusive: whitespace recipient is broadcast", filter: awaitRecipientFilter{recipient: "hq-dog-alpha"}, line: emptyRecipFn, want: true},
+		{name: "inclusive: addressed to self wakes", filter: awaitRecipientFilter{recipient: "hq-dog-alpha"}, line: toSelf, want: true},
+		{name: "inclusive: addressed to other is skipped", filter: awaitRecipientFilter{recipient: "hq-dog-alpha"}, line: toOther, want: false},
+		{name: "inclusive: malformed fails open", filter: awaitRecipientFilter{recipient: "hq-dog-alpha"}, line: malformed, want: true},
+		{name: "inclusive: non-JSON fails open", filter: awaitRecipientFilter{recipient: "hq-dog-alpha"}, line: notJSON, want: true},
+
+		// Strict filter with identity: only self-addressed events wake.
+		{name: "strict: broadcast ignored", filter: awaitRecipientFilter{recipient: "hq-dog-alpha", recipientOnly: true}, line: broadcast, want: false},
+		{name: "strict: addressed to self wakes", filter: awaitRecipientFilter{recipient: "hq-dog-alpha", recipientOnly: true}, line: toSelf, want: true},
+		{name: "strict: addressed to other ignored", filter: awaitRecipientFilter{recipient: "hq-dog-alpha", recipientOnly: true}, line: toOther, want: false},
+		{name: "strict: malformed fails open", filter: awaitRecipientFilter{recipient: "hq-dog-alpha", recipientOnly: true}, line: malformed, want: true},
+
+		// Matching is trim + case-insensitive.
+		{name: "inclusive: case-insensitive match", filter: awaitRecipientFilter{recipient: "HQ-DOG-ALPHA"}, line: toSelf, want: true},
+		{name: "inclusive: event recipient whitespace tolerated", filter: awaitRecipientFilter{recipient: "hq-dog-alpha"}, line: `{"ts":"t","type":"nudge","recipient":" hq-dog-alpha ","actor":"a"}`, want: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := tt.filter.wakesOn(tt.line); got != tt.want {
+				t.Errorf("wakesOn(%q) = %v, want %v", tt.line, got, tt.want)
+			}
+		})
+	}
+}
+
+func TestWaitForEventsFile_RecipientRouting(t *testing.T) {
+	// End-to-end: a waiter with an identity skips events addressed to other
+	// sessions and wakes only on its own (inclusive mode), or only on
+	// self-addressed events (strict mode).
+	eventsPath := filepath.Join(t.TempDir(), ".events.jsonl")
+	if err := os.WriteFile(eventsPath, []byte(""), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	appendLine := func(line string) {
+		f, err := os.OpenFile(eventsPath, os.O_APPEND|os.O_WRONLY, 0644)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer f.Close()
+		if _, err := f.WriteString(line + "\n"); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	t.Run("inclusive skips others, wakes on self", func(t *testing.T) {
+		filter := awaitRecipientFilter{recipient: "hq-dog-alpha"}
+		ctx, cancel := context.WithTimeout(context.Background(), 700*time.Millisecond)
+		defer cancel()
+
+		// Addressed to another session — must NOT wake this waiter.
+		go func() {
+			time.Sleep(200 * time.Millisecond)
+			appendLine(`{"ts":"t","type":"nudge","recipient":"hq-deacon","actor":"deacon"}`)
+		}()
+
+		result, err := waitForEventsFile(ctx, eventsPath, filter)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if result.Reason != "timeout" {
+			t.Errorf("expected timeout (event addressed to another session), got %q", result.Reason)
+		}
+
+		// Now an event addressed to this waiter — must wake.
+		ctx2, cancel2 := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel2()
+		go func() {
+			time.Sleep(200 * time.Millisecond)
+			appendLine(`{"ts":"t","type":"nudge","recipient":"hq-dog-alpha","actor":"deacon"}`)
+		}()
+		result, err = waitForEventsFile(ctx2, eventsPath, filter)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if result.Reason != "signal" {
+			t.Errorf("expected signal, got %q", result.Reason)
+		}
+	})
+
+	t.Run("strict ignores broadcasts, wakes on self", func(t *testing.T) {
+		filter := awaitRecipientFilter{recipient: "hq-dog-alpha", recipientOnly: true}
+
+		// A broadcast event must NOT wake a strict waiter.
+		ctx, cancel := context.WithTimeout(context.Background(), 700*time.Millisecond)
+		defer cancel()
+		go func() {
+			time.Sleep(200 * time.Millisecond)
+			appendLine(`{"ts":"t","type":"sling","actor":"deacon"}`)
+		}()
+		result, err := waitForEventsFile(ctx, eventsPath, filter)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if result.Reason != "timeout" {
+			t.Errorf("expected timeout (broadcast ignored in strict mode), got %q", result.Reason)
+		}
+
+		// An event addressed to this waiter must wake.
+		ctx2, cancel2 := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel2()
+		go func() {
+			time.Sleep(200 * time.Millisecond)
+			appendLine(`{"ts":"t","type":"nudge","recipient":"hq-dog-alpha","actor":"deacon"}`)
+		}()
+		result, err = waitForEventsFile(ctx2, eventsPath, filter)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if result.Reason != "signal" {
+			t.Errorf("expected signal, got %q", result.Reason)
+		}
+	})
 }
 
 func TestBackoffWindowResumption(t *testing.T) {
@@ -388,6 +615,8 @@ esac
 	oldBackoffMax := awaitSignalBackoffMax
 	oldQuiet := awaitSignalQuiet
 	oldAgentBead := awaitSignalAgentBead
+	oldRecipient := awaitSignalRecipient
+	oldRecipientOnly := awaitSignalRecipientOnly
 	oldJSON := moleculeJSON
 	t.Cleanup(func() {
 		awaitSignalTimeout = oldTimeout
@@ -396,6 +625,8 @@ esac
 		awaitSignalBackoffMax = oldBackoffMax
 		awaitSignalQuiet = oldQuiet
 		awaitSignalAgentBead = oldAgentBead
+		awaitSignalRecipient = oldRecipient
+		awaitSignalRecipientOnly = oldRecipientOnly
 		moleculeJSON = oldJSON
 	})
 
@@ -405,6 +636,8 @@ esac
 	awaitSignalBackoffMax = ""
 	awaitSignalQuiet = true
 	awaitSignalAgentBead = "gt-gastown-refinery"
+	awaitSignalRecipient = ""
+	awaitSignalRecipientOnly = false
 	moleculeJSON = false
 
 	if err := runMoleculeAwaitSignal(nil, nil); err != nil {

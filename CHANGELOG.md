@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **First-class recipient routing for event wakes** — events on the shared
+  `~/gt/.events.jsonl` stream can now carry a `recipient` field naming the
+  session an event is addressed to (conventionally the recipient's tmux
+  session name, matching `$GT_SESSION`). Producers use `events.LogTo` /
+  `events.LogFeedTo` (or `gt activity emit --recipient <session>`);
+  `gt mol await-signal` resolves its own identity from `--recipient` or
+  `$GT_SESSION` and, by default, wakes on broadcasts plus events addressed
+  to it while skipping events addressed to other sessions. `--recipient-only`
+  enables strict mode (wake only on self-addressed events) — the orphan-safe
+  mode where a session that cannot identify itself can never self-wake on
+  town-wide activity. Unparseable lines always wake (fail open).
+  `gt nudge` now addresses its event log entry to the resolved target
+  session. Broadcast behavior is unchanged for events without a recipient
+  and for waiters without an identity (legacy watchers, scripts, paneless
+  sessions). Wire-compatible: the field is `omitempty` and older readers
+  ignore it. (hq-35mv)
+
 ### Changed
 
 - **Dolt 2.6.0 is now the minimum supported version** (was 2.0.7). `gt install`
