@@ -470,6 +470,129 @@ func TestVerifyExportCounts_SpikeBaselineUnstable(t *testing.T) {
 	}
 }
 
+// ga10DScaleRecord builds a single JSONL line of at least 531,928 bytes — the
+// size of the real game/issues.jsonl line 13 (the ga-10d record whose unbounded
+// notes field truncated the spike detector's HEAD count, hq-lpkd).
+func ga10DScaleRecord(t *testing.T) []byte {
+	t.Helper()
+	rec, err := json.Marshal(map[string]interface{}{
+		"id":    "ga-10d",
+		"title": "GTM act-of-record",
+		"notes": strings.Repeat("x", 531928),
+	})
+	if err != nil {
+		t.Fatalf("marshaling ga-10d fixture: %v", err)
+	}
+	if len(rec) < 531928 {
+		t.Fatalf("ga-10d fixture line too small: %d bytes", len(rec))
+	}
+	return rec
+}
+
+// writeLargeLineIssuesFile writes n lines where line idxBig is a ga-10d-scale
+// (>531KB) record, mirroring the real game/issues.jsonl shape.
+func writeLargeLineIssuesFile(t *testing.T, dir string, n, idxBig int) {
+	t.Helper()
+	var content []byte
+	big := ga10DScaleRecord(t)
+	for i := 0; i < n; i++ {
+		if i == idxBig {
+			content = append(content, big...)
+		} else {
+			content = append(content, []byte(`{"id":"rec-`+itoa(i)+`","title":"Record `+itoa(i)+`"}`)...)
+		}
+		content = append(content, '\n')
+	}
+	if err := os.WriteFile(filepath.Join(dir, "issues.jsonl"), content, 0644); err != nil {
+		t.Fatalf("writing fixture: %v", err)
+	}
+}
+
+func TestPreviousCommitLineCount_LargeLines(t *testing.T) {
+	gitRepo := t.TempDir()
+	initGitRepo(t, gitRepo)
+
+	dbDir := filepath.Join(gitRepo, "testdb")
+	if err := os.MkdirAll(dbDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	// 160 lines with a >64KB record at line 13 — the exact shape that made the
+	// old bufio.Scanner (default 64KB token limit, Err unchecked) return 12
+	// instead of 160 and false-halt the export (hq-lpkd).
+	writeLargeLineIssuesFile(t, dbDir, 160, 12)
+	commitAll(t, gitRepo, "baseline with large record")
+
+	got, err := previousCommitLineCount(gitRepo, "testdb/issues.jsonl")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if got != 160 {
+		t.Errorf("expected exact count 160 with >64KB line, got %d (truncation regression)", got)
+	}
+}
+
+func TestPreviousCommitLineCount_EdgeCases(t *testing.T) {
+	gitRepo := t.TempDir()
+	initGitRepo(t, gitRepo)
+
+	dbDir := filepath.Join(gitRepo, "testdb")
+	if err := os.MkdirAll(dbDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	// Final line without trailing newline still counts as one line.
+	if err := os.WriteFile(filepath.Join(dbDir, "issues.jsonl"), []byte("{\"id\":\"a\"}\n{\"id\":\"b\"}"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	commitAll(t, gitRepo, "no trailing newline")
+	got, err := previousCommitLineCount(gitRepo, "testdb/issues.jsonl")
+	if err != nil || got != 2 {
+		t.Errorf("trailing partial line: expected 2, got %d (err %v)", got, err)
+	}
+
+	// Empty file → 0 lines (caller treats as first export).
+	if err := os.WriteFile(filepath.Join(dbDir, "issues.jsonl"), []byte(""), 0644); err != nil {
+		t.Fatal(err)
+	}
+	commitAll(t, gitRepo, "empty file")
+	got, err = previousCommitLineCount(gitRepo, "testdb/issues.jsonl")
+	if err != nil || got != 0 {
+		t.Errorf("empty file: expected 0, got %d (err %v)", got, err)
+	}
+
+	// File missing from HEAD → 0, nil (first export, no baseline).
+	got, err = previousCommitLineCount(gitRepo, "testdb/missing.jsonl")
+	if err != nil || got != 0 {
+		t.Errorf("missing file: expected 0, got %d (err %v)", got, err)
+	}
+}
+
+// TestVerifyExportCounts_NoFalseSpikeLargeLines pins the hq-lpkd regression:
+// a legitimate HEAD containing >64KB lines must not trigger the spike detector.
+// Before the fix, previousCommitLineCount truncated the HEAD count (12 instead
+// of 160), producing a bogus 1233% jump that halted the export and mailed a
+// HIGH escalation every ~30min.
+func TestVerifyExportCounts_NoFalseSpikeLargeLines(t *testing.T) {
+	gitRepo := t.TempDir()
+	initGitRepo(t, gitRepo)
+
+	dbDir := filepath.Join(gitRepo, "testdb")
+	if err := os.MkdirAll(dbDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	writeLargeLineIssuesFile(t, dbDir, 160, 12)
+	commitAll(t, gitRepo, "baseline with large record")
+
+	d := &Daemon{logger: log.New(io.Discard, "", 0)}
+
+	// Current export matches HEAD exactly (160 lines) — zero change.
+	counts := map[string]int{"testdb": 160}
+	spikes := d.verifyExportCounts(gitRepo, []string{"testdb"}, counts, 0.20)
+	if len(spikes) != 0 {
+		t.Errorf("expected no spike for unchanged 160-line count with >64KB line, got %v (HEAD count truncated?)", spikes)
+	}
+}
+
 func TestSpikeBaselineSaveLoadRemove(t *testing.T) {
 	dir := t.TempDir()
 

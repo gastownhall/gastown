@@ -739,6 +739,12 @@ func filterTestPollution(data []byte) ([]byte, int) {
 
 // previousCommitLineCount returns the line count of a file in the previous git
 // commit (HEAD). Returns 0, nil if the file doesn't exist in HEAD (first export).
+//
+// Counting is done directly on the captured git output (bytes.Count over '\n')
+// rather than a bufio.Scanner: JSONL records can contain arbitrarily long lines
+// (the ga-10d notes field exceeded 531KB), and a Scanner at the default 64KB
+// token limit silently stops at such a line, truncating the count and making
+// the spike detector false-halt the export (hq-lpkd).
 func previousCommitLineCount(gitRepo, relPath string) (int, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), gitCmdTimeout)
 	defer cancel()
@@ -755,9 +761,10 @@ func previousCommitLineCount(gitRepo, relPath string) (int, error) {
 		return 0, nil
 	}
 
-	lines := 0
-	scanner := bufio.NewScanner(&stdout)
-	for scanner.Scan() {
+	data := stdout.Bytes()
+	lines := bytes.Count(data, []byte("\n"))
+	if len(data) > 0 && data[len(data)-1] != '\n' {
+		// Final line without trailing newline still counts as one line.
 		lines++
 	}
 	return lines, nil
