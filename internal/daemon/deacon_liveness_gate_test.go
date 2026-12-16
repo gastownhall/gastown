@@ -150,8 +150,10 @@ func (e *livenessTestEnv) killSessionCalls() int {
 }
 
 // TestCheckDeaconHeartbeat_LivenessGate very-stale heartbeat path: a live pane
-// frontend defers the kill within the hard cap; a dead frontend (or an age
-// past the cap) still kills. hq-ccc ghost-race prevention.
+// frontend defers the kill within the hard cap; a dead frontend still kills;
+// past the cap the override now requires freeze evidence (hq-ek6i): an actively
+// changing pane defers (mid-turn), a pane frozen across the quorum of probes
+// kills. hq-ccc ghost-race prevention + hq-ek6i false-kill prevention.
 func TestCheckDeaconHeartbeat_LivenessGate(t *testing.T) {
 	livePID := livePanePID(t) // sacrificial child: alive, and safe for KillSessionWithProcesses to reap
 
@@ -159,6 +161,7 @@ func TestCheckDeaconHeartbeat_LivenessGate(t *testing.T) {
 		name         string
 		heartbeatAge time.Duration
 		panePID      string
+		ticks        int // checkDeaconHeartbeat invocations (freeze quorum needs 2 probes)
 		wantDeferred bool
 		wantOverride bool
 		wantKill     bool
@@ -168,6 +171,7 @@ func TestCheckDeaconHeartbeat_LivenessGate(t *testing.T) {
 			name:         "very stale, frontend alive, age within cap — kill deferred",
 			heartbeatAge: 21 * time.Minute,
 			panePID:      livePID,
+			ticks:        1,
 			wantDeferred: true,
 			desc:         "Live frontend mid-turn must not be killed; the kill would orphan the server-side session (hq-ccc)",
 		},
@@ -175,16 +179,18 @@ func TestCheckDeaconHeartbeat_LivenessGate(t *testing.T) {
 			name:         "very stale, frontend dead — kill proceeds",
 			heartbeatAge: 21 * time.Minute,
 			panePID:      "", // filled with deadPanePID in the loop
+			ticks:        1,
 			wantKill:     true,
 			desc:         "Dead frontend means a genuinely stuck session; the safety net must still fire",
 		},
 		{
-			name:         "very stale, frontend alive, age over hard cap — kill proceeds",
+			name:         "very stale, frontend alive, age over hard cap, pane frozen across quorum — kill proceeds",
 			heartbeatAge: 61 * time.Minute,
 			panePID:      livePID,
+			ticks:        2, // fake tmux capture is constant: probe 1 arms the freeze count, probe 2 meets the quorum
 			wantOverride: true,
 			wantKill:     true,
-			desc:         "A frontend alive an hour without a heartbeat is hung; the bounded deferral must expire",
+			desc:         "A frontend alive an hour without a heartbeat AND a frozen pane is hung; the override must fire once freeze evidence accumulates (hq-ek6i)",
 		},
 	}
 
@@ -197,7 +203,13 @@ func TestCheckDeaconHeartbeat_LivenessGate(t *testing.T) {
 			env := setupLivenessTest(t, panePID)
 			writeDeaconHeartbeat(t, env.daemon.config.TownRoot, tc.heartbeatAge)
 
-			env.daemon.checkDeaconHeartbeat()
+			ticks := tc.ticks
+			if ticks == 0 {
+				ticks = 1
+			}
+			for i := 0; i < ticks; i++ {
+				env.daemon.checkDeaconHeartbeat()
+			}
 
 			out := env.logBuf.String()
 			if tc.wantDeferred && !strings.Contains(out, "deferring kill") {
@@ -219,31 +231,35 @@ func TestCheckDeaconHeartbeat_LivenessGate(t *testing.T) {
 // TestCheckDeaconHeartbeat_LivenessGatePreRestart covers the pre-restart kill
 // path: after a daemon-driven Deacon restart, a live frontend defers the kill
 // while within 3x the grace period (the first heartbeat may be slow under GPU
-// latency), and the kill proceeds past that bound.
+// latency), and past that bound the hq-ek6i freeze quorum applies: an active
+// pane defers, a pane frozen across the quorum of probes kills.
 func TestCheckDeaconHeartbeat_LivenessGatePreRestart(t *testing.T) {
 	livePID := livePanePID(t) // sacrificial child: alive, and safe for KillSessionWithProcesses to reap
 
 	tests := []struct {
-		name           string
-		startedAgo     time.Duration
-		heartbeatAge   time.Duration
-		wantDeferred   bool
-		wantKill       bool
-		desc           string
+		name         string
+		startedAgo   time.Duration
+		heartbeatAge time.Duration
+		ticks        int
+		wantDeferred bool
+		wantKill     bool
+		desc         string
 	}{
 		{
 			name:         "pre-restart heartbeat, frontend alive, within 3x grace — kill deferred",
 			startedAgo:   6 * time.Minute,  // past default 5m grace, within 15m bound
 			heartbeatAge: 30 * time.Minute, // predates the restart
+			ticks:        1,
 			wantDeferred: true,
 			desc:         "Restarted Deacon slow to first heartbeat must not be killed",
 		},
 		{
-			name:         "pre-restart heartbeat, frontend alive, elapsed over 3x grace — kill proceeds",
+			name:         "pre-restart heartbeat, frontend alive, elapsed over 3x grace, pane frozen across quorum — kill proceeds",
 			startedAgo:   20 * time.Minute, // past the 15m bound
 			heartbeatAge: 60 * time.Minute,
+			ticks:        2, // fake tmux capture is constant: probe 1 arms the freeze count, probe 2 meets the quorum
 			wantKill:     true,
-			desc:         "Beyond 3x grace with no fresh heartbeat the kill must fire even with a live frontend",
+			desc:         "Beyond 3x grace with no fresh heartbeat and a frozen pane the kill must fire even with a live frontend (hq-ek6i)",
 		},
 	}
 
@@ -253,7 +269,13 @@ func TestCheckDeaconHeartbeat_LivenessGatePreRestart(t *testing.T) {
 			writeDeaconHeartbeat(t, env.daemon.config.TownRoot, tc.heartbeatAge)
 			env.daemon.deaconLastStarted = time.Now().Add(-tc.startedAgo)
 
-			env.daemon.checkDeaconHeartbeat()
+			ticks := tc.ticks
+			if ticks == 0 {
+				ticks = 1
+			}
+			for i := 0; i < ticks; i++ {
+				env.daemon.checkDeaconHeartbeat()
+			}
 
 			out := env.logBuf.String()
 			if tc.wantDeferred && !strings.Contains(out, "deferring kill") {
@@ -330,12 +352,20 @@ func TestDeaconKillDeferredBound(t *testing.T) {
 		}
 	})
 
-	t.Run("frontend alive, elapsed over limit — not deferred", func(t *testing.T) {
+	t.Run("frontend alive, elapsed over limit — kill proceeds once pane freeze quorum is met", func(t *testing.T) {
 		t.Setenv("TMUX_FAKE_PANE_PID", strconv.Itoa(os.Getpid()))
 		var buf strings.Builder
 		d := &Daemon{tmux: tmux.NewTmux(), logger: log.New(&buf, "", 0)}
+		// Probe 1 past the limit: pane content constant (fake tmux returns
+		// empty), freeze count below quorum — deferred pending confirmation
+		// (hq-ek6i: a quiet moment between output bursts must not trigger the
+		// override on first sighting).
+		if !d.deaconKillDeferred("hq-deacon", 90*time.Minute, time.Hour, "heartbeat age", "cap") {
+			t.Error("expected first over-limit probe to defer pending freeze confirmation")
+		}
+		// Probe 2: pane frozen across the quorum — the override kill proceeds.
 		if d.deaconKillDeferred("hq-deacon", 90*time.Minute, time.Hour, "heartbeat age", "cap") {
-			t.Error("expected kill to proceed past limit")
+			t.Error("expected kill to proceed past limit once the freeze quorum is met")
 		}
 		if !strings.Contains(buf.String(), "liveness gate overridden") {
 			t.Errorf("expected override log, got: %s", buf.String())
