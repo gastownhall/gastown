@@ -35,7 +35,7 @@ No WITNESS_PING mail is sent. Witnesses observe the Deacon's last_activity
 timestamp instead, and only send an alert to the Mayor if the Deacon appears
 unresponsive (>5 minutes stale). This avoids heartbeat mail spam.
 
-## Pane-Owner Guard (hq-c4k9)
+## Pane-Owner Guard (hq-c4k9, hq-wwh5)
 
 Town sessions must verify they still own their tmux pane generation before
 mutating town state. Echo-wake orphans and superseded predecessors (the
@@ -61,9 +61,13 @@ created time, so it stays inside its birth window (verified live
 Wiring: the `pane-owner-check` step runs the guard once at cycle start
 (right after heartbeat). Every step that performs a TOWN MUTATION — closing
 beads/convoy/gates (bd close, gt convoy check, bd gate close), wisp ops
-(gt compact, patrol report/digest), or dispatching work (gt sling, gt dog
-dispatch) — re-runs `gt pane-owner` immediately before its mutating
-commands, because a long cycle can outlive its pane generation.
+(gt compact, patrol report/digest), dispatching work (gt sling, gt dog
+dispatch), or destructive session/process/worker operations (gt dog
+clear/add/remove, gt dog dispatch, gt witness/refinery restart, gt deacon
+cleanup-orphans, gt warrant file, dolt kill-imposters/cleanup) — re-runs
+`gt pane-owner` immediately before its mutating commands, because a long
+cycle can outlive its pane generation. The destructive-operations coverage
+extends the original bd-close/wisp-op/sling families (hq-wwh5).
 
 Stand-down rule (exit 1 anywhere): stop mutating immediately. Do NOT run
 `gt patrol report`, do NOT hand off, do NOT sling/dispatch, do NOT close or
@@ -109,7 +113,7 @@ When `await-signal` outputs `EFFORT: full`, run all steps thoroughly (normal mod
 
 The goal: idle cycles should burn ~10% of the tokens a full patrol uses."""
 formula = "mol-deacon-patrol"
-version = 17
+version = 18
 
 [vars]
 [vars.wisp_type]
@@ -297,6 +301,11 @@ needs = ["inbox-check"]
 description = """
 Clean up orphaned claude subagent processes.
 
+> **PANE-OWNER RE-CHECK (hq-wwh5):** run `gt pane-owner` before `gt deacon
+> cleanup-orphans` below (SIGTERM sweep). Exit 0/2 → proceed. Exit 1 → stand
+> down per the pane-owner-check step protocol (no process kills, no patrol
+> report, no handoff, no mail).
+
 Claude Code's Task tool spawns subagent processes that sometimes don't clean up
 properly after completion. These accumulate and consume significant memory.
 
@@ -344,6 +353,12 @@ title = "Detect and clean runtime test pollution"
 needs = ["inbox-check"]
 description = """
 Detect and clean runtime pollution left by tests and dead processes.
+
+> **PANE-OWNER RE-CHECK (hq-wwh5):** run `gt pane-owner` before the mutating
+> commands in this step (`gt dolt kill-imposters`, stale-dir removal,
+> dead-dog worktree prune). Exit 0/2 → proceed. Exit 1 → stand down per the
+> pane-owner-check step protocol (no kills/removals, no patrol report, no
+> handoff, no mail).
 
 This step cleans up four categories of pollution. **Only clean items where the
 owning process is confirmed dead** — never kill or remove resources owned by
@@ -657,6 +672,12 @@ needs = ["heartbeat-mid"]
 description = """
 Check Witness and Refinery health for each rig.
 
+> **PANE-OWNER RE-CHECK (hq-wwh5):** run `gt pane-owner` before any
+> `gt witness restart <rig>` / `gt refinery restart <rig>` below (session
+> kill+respawn). Exit 0/2 → proceed. Exit 1 → stand down per the
+> pane-owner-check step protocol (no restarts, no patrol report, no handoff,
+> no mail).
+
 **IMPORTANT: Skip DOCKED/PARKED rigs**
 Before checking any rig, verify its operational state:
 ```bash
@@ -857,6 +878,11 @@ needs = ["dolt-health"]
 description = """
 Defense-in-depth DETECTION of zombie polecats that Witness should have cleaned.
 
+> **PANE-OWNER RE-CHECK (hq-wwh5):** run `gt pane-owner` before `gt warrant file`
+> below (warrant = bead creation). Exit 0/2 → proceed. Exit 1 → stand down
+> per the pane-owner-check step protocol (no warrants, no patrol report, no
+> handoff, no mail).
+
 **⚠️ CRITICAL: The Deacon has NO kill authority.**
 
 These are workers with context, mid-task progress, unsaved state. Every kill
@@ -937,6 +963,12 @@ needs = ["health-scan"]
 description = """
 Ensure dog pool has available workers for dispatch.
 
+> **PANE-OWNER RE-CHECK (hq-wwh5):** run `gt pane-owner` before `gt dog add` /
+> `gt dog remove` below (pool mutation — spawns or destroys a dog's session
+> and work state). Exit 0/2 → proceed. Exit 1 → stand down per the
+> pane-owner-check step protocol (no pool mutations, no patrol report, no
+> handoff, no mail).
+
 **Step 1: Check dog pool status**
 ```bash
 gt dog status
@@ -971,6 +1003,12 @@ title = "Check for stuck dogs"
 needs = ["dog-pool-maintenance"]
 description = """
 Check for dogs that have been working too long (stuck).
+
+> **PANE-OWNER RE-CHECK (hq-wwh5):** run `gt pane-owner` before `gt warrant file`
+> and `gt dog clear <name> --force` below (warrant = bead creation; force-clear
+> destroys a dog's work state). Exit 0/2 → proceed. Exit 1 → stand down per
+> the pane-owner-check step protocol (no warrants/clears, no patrol report,
+> no handoff, no mail).
 
 Dogs dispatched via `gt dog dispatch --plugin` are marked as "working" with
 a work description like "plugin:rebuild-gt". If a dog hangs, crashes, or
