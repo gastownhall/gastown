@@ -655,7 +655,21 @@ gt mail send mayor/ -s "Health: <rig> <component> unresponsive" \\
       Error signals: <details>"
 ```
 
-Reset unresponsive_cycles to 0 when component responds normally."""
+Reset unresponsive_cycles to 0 when component responds normally.
+
+  **PATROL PROBES (ga-z24 / hq-b3kr — zero-LLM, read-only, ~2s/cycle total):**
+  Run BOTH probes every cycle (town-plane wiring per Overseer GO D48):
+  ```bash
+  python3 /gt/game/refinery/rig/scripts/patrol_probes/dispatch_health.py
+  python3 /gt/game/refinery/rig/scripts/patrol_probes/store_health.py
+  ```
+  Handling (digest-collapse, COMMS-PROTOCOL P9): rc 0 -> one summary line in the
+  patrol log, nothing else. rc 1 -> ALERT: mail mayor/ the probe's named line
+  (DISPATCH-STALLED = park-latch/phantom-capacity class; STORE-SKEW = Dec-10
+  split-brain class). rc 127 -> probe broken: escalate (factory failure, not
+  town failure). Quiet-window gating honored (scheduler paused / live
+  /gt/scratch/window-lease.json -> DISPATCH-QUIET, no mail).
+  """
 
 [[steps]]
 id = "dolt-health"
