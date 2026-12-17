@@ -9,6 +9,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Container entrypoint starts the Gas Town daemon** — `docker-entrypoint.sh`
+  now runs `gt daemon start` after the workspace install/refresh step. The
+  entrypoint executes on every container start (crash restart, `docker
+  restart`, `restart:always`), while `gt up` only runs on a full host boot —
+  previously a restarted container ran headless until an external monitor
+  started the daemon. The start is non-fatal (a failure logs a WARN and the
+  container keeps running), and the daemon ensures its own Dolt SQL server.
+  Note: deployments that override the entrypoint in compose (custom boot
+  sequences) must add `gt daemon start` to their override too. (hq-pexn)
+
 - **First-class recipient routing for event wakes** — events on the shared
   `~/gt/.events.jsonl` stream can now carry a `recipient` field naming the
   session an event is addressed to (conventionally the recipient's tmux
