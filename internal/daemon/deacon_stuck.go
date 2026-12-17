@@ -38,10 +38,16 @@ package daemon
 //     WHEN to look; pane activity decides WHAT the session is doing.
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
+
+	"github.com/steveyegge/gastown/internal/opencode"
+	"github.com/steveyegge/gastown/internal/orphanreap"
 )
 
 const (
@@ -196,4 +202,142 @@ func (d *Daemon) deaconPanePID(sessionName string) string {
 func hashPaneContent(content string) string {
 	sum := sha256.Sum256([]byte(content))
 	return hex.EncodeToString(sum[:])
+}
+
+// ---------------------------------------------------------------------------
+// hq-xa3j: session-level liveness probe — the idle-vs-hung discriminator the
+// byte-identical pane probe cannot provide.
+//
+// Evidence (Dec 16/17 overnight, hq-xa3j): the freeze-probe override killed an
+// IDLE-HEALTHY Deacon 7 times in 8.5h (~hourly cadence, all self-heal). An
+// EFFORT:reduced Deacon between patrol turns produces NO pane output —
+// byte-identical captures read "Quiet" exactly like a frozen session — and its
+// heartbeat only advances per-turn, so it naturally ages past the 3x
+// very-stale cap. Quiet is an insufficient idle-vs-hung discriminator: an idle
+// agent and a hung agent are BOTH quiet.
+//
+// The missing discriminator is SESSION-LEVEL responsiveness: an idle-alive
+// session responds to a real probe against the shared serve; a hung one does
+// not. Before the override kill may fire on a frozen pane, the liveness gate
+// now asks the serve plane whether the pane-bound session still exists and
+// responds (the same pane-pid → start → session-created correlation the
+// predecessor-capture path uses):
+//
+//   - Responsive (serve answered; at least one pane-bound session present):
+//     the pane is IDLE, not hung — defer the kill (the hq-xa3j fix).
+//   - Unresponsive (serve unreachable/timeout across a retry): the execution
+//     plane backing the agent is down or hung — the kill proceeds.
+//   - Unknown (no service discovery, pane/procfs unreadable, zero correlated
+//     candidates): pre-hq-xa3j behavior (frozen pane across the quorum
+//     kills), so the safety net never regresses into a no-kill state.
+// ---------------------------------------------------------------------------
+
+// sessionLivenessVerdict is the outcome of the hq-xa3j session-level liveness
+// probe: does the serve plane backing an agent session respond?
+type sessionLivenessVerdict int
+
+const (
+	// sessionLivenessUnknown means the probe could not run, or could not
+	// reach a conclusion (no service discovery, unreadable pane/procfs, zero
+	// correlated candidates). Callers fall back to pre-hq-xa3j behavior so
+	// the safety net never regresses into a no-kill state.
+	sessionLivenessUnknown sessionLivenessVerdict = iota
+	// sessionLivenessResponsive means the serve answered and the pane-bound
+	// session exists: the agent's execution plane is alive. A quiet pane in
+	// this state is IDLE (no turn running), not hung.
+	sessionLivenessResponsive
+	// sessionLivenessUnresponsive means the serve failed to answer (network
+	// error/timeout across a retry): hang evidence — the freeze override may
+	// proceed.
+	sessionLivenessUnresponsive
+)
+
+// deaconSessionProbeTimeout bounds each serve-probe attempt. The pane-bound
+// session list is fetched on the watchdog goroutine; a hung serve must not
+// block the heartbeat loop indefinitely. A variable (not a const) so tests
+// can shorten it.
+var deaconSessionProbeTimeout = 10 * time.Second
+
+// probeDeaconSessionLiveness reports whether the serve plane backing the
+// named agent session responds to a real probe.
+//
+// Steps (all best-effort; every failure mode is a verdict, never a panic):
+//  1. resolve the pane frontend pid and its /proc start time;
+//  2. build the shared-serve client (service discovery);
+//  3. list serve sessions (one retry — a transient blip is not a hang);
+//  4. correlate pane → session (same directory, created within tolerance of
+//     pane start). At least one candidate present: the serve plane answered
+//     and a session bound to the pane's generation exists → Responsive.
+//     Zero candidates cannot confirm the pane's own session → Unknown (the
+//     pre-hq-xa3j freeze quorum decides).
+//
+// Like all deacon watchdog state this runs on the heartbeat loop goroutine —
+// no synchronization. It holds no state of its own (the pane-activity
+// sampler's per-session slots, hq-9z6t, are untouched).
+func (d *Daemon) probeDeaconSessionLiveness(sessionName string) sessionLivenessVerdict {
+	if d.tmux == nil || d.config == nil {
+		return sessionLivenessUnknown
+	}
+	workDir := filepath.Join(d.config.TownRoot, "deacon")
+	pidStr, err := d.tmux.GetPanePID(sessionName)
+	if err != nil {
+		return sessionLivenessUnknown
+	}
+	panePID, err := strconv.Atoi(strings.TrimSpace(pidStr))
+	if err != nil || panePID <= 0 {
+		return sessionLivenessUnknown
+	}
+	paneStart, ok := orphanreap.ProcessStartEpoch(panePID)
+	if !ok {
+		return sessionLivenessUnknown
+	}
+	client, err := newDeaconServeClient()
+	if err != nil {
+		// No service discovery: this host runs no serve-based session plane
+		// — the probe cannot run.
+		d.logger.Printf("Stuck-agent-dog: session probe: no opencode service discovery (%v); verdict unknown", err)
+		return sessionLivenessUnknown
+	}
+	sessions, err := d.listDeaconServeSessions(client)
+	if err != nil {
+		// Serve did not answer even after the retry: the execution plane
+		// backing the agent is down or hung.
+		d.logger.Printf("Stuck-agent-dog: session probe: serve session listing failed after retry (%v); verdict unresponsive", err)
+		return sessionLivenessUnresponsive
+	}
+	candidates := orphanreap.CorrelatePaneSessions(sessions, workDir, paneStart, orphanreap.DefaultCorrelationTolerance)
+	if len(candidates) == 0 {
+		d.logger.Printf("Stuck-agent-dog: session probe: no pane-bound session for pane pid %d in %s; verdict unknown", panePID, workDir)
+		return sessionLivenessUnknown
+	}
+	// At least one candidate: the serve answered and a session bound to the
+	// pane's generation exists. CorrelatePaneSessions sorts by created-at
+	// ascending — the earliest candidate in the window is the pane frontend's
+	// own session; later ones are typically echo-wake artifacts. The artifact
+	// sessions do not change the verdict: the probe is read-only (unlike the
+	// predecessor-capture path, which fails safe on ambiguity because
+	// deleting the wrong session is destructive), and a responding serve
+	// plane means a quiet pane is idle, not hung.
+	if len(candidates) > 1 {
+		d.logger.Printf("Stuck-agent-dog: session probe: %d correlated candidates for pane pid %d (earliest is the pane's own session); verdict responsive", len(candidates), panePID)
+	}
+	return sessionLivenessResponsive
+}
+
+// listDeaconServeSessions lists serve sessions with one retry: a transient
+// blip must not be read as a hang. Each attempt gets a fresh context so a
+// timed-out first attempt does not expire the retry's budget.
+func (d *Daemon) listDeaconServeSessions(client *opencode.Client) ([]opencode.SessionInfo, error) {
+	var sessions []opencode.SessionInfo
+	var err error
+	for attempt := 1; attempt <= 2; attempt++ {
+		ctx, cancel := context.WithTimeout(context.Background(), deaconSessionProbeTimeout)
+		sessions, err = client.ListSessions(ctx, orphanreap.DefaultListMaxPages)
+		cancel()
+		if err == nil {
+			return sessions, nil
+		}
+		d.logger.Printf("Stuck-agent-dog: session probe: listing serve sessions failed (attempt %d/2): %v", attempt, err)
+	}
+	return nil, err
 }

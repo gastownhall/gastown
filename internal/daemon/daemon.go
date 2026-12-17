@@ -1858,10 +1858,13 @@ func (d *Daemon) deaconFrontendAlive(sessionName string) bool {
 // signal (deacon_stuck.go) instead of killing on elapsed time alone. A pane
 // that is actively changing is a long turn — defer (the 07:08:31Z false
 // positive killed exactly such a session). A pane frozen across the quorum
-// of consecutive probes is a hang — proceed with the kill (ga-10d D76/D78:
-// the freeness gate deadlocked on a hung-but-alive pane; freeze evidence
-// breaks the deadlock). An unprobeable pane falls back to the pre-hq-ek6i
-// elapsed-time behavior so the safety net never regresses.
+// of consecutive probes is a hang candidate — but NOT a kill on its own
+// (hq-xa3j): byte-identical pane output cannot distinguish idle from hung,
+// and an idle-healthy Deacon was kill-looped on the freeze override alone.
+// The override kill now additionally requires the session-level liveness
+// probe (deacon_stuck.go) to confirm: a pane-bound session that responds to
+// the serve probe is idle, not hung — defer. An unprobeable pane falls back
+// to the pre-hq-ek6i elapsed-time behavior so the safety net never regresses.
 func (d *Daemon) deaconKillDeferred(sessionName string, elapsed, limit time.Duration, elapsedDesc, limitDesc string) bool {
 	if !d.deaconFrontendAlive(sessionName) {
 		return false
@@ -1887,6 +1890,25 @@ func (d *Daemon) deaconKillDeferred(sessionName string, elapsed, limit time.Dura
 				elapsedDesc, elapsed.Round(time.Minute), limitDesc, freezeCount, deaconKillFreezeQuorum)
 			return true
 		}
+		// hq-xa3j: freeze evidence alone is NOT sufficient. A byte-identical
+		// pane cannot distinguish idle (no turn running) from hung (frozen):
+		// an EFFORT:reduced Deacon between patrol turns is quiet for hours
+		// and was kill-looped 7x/8.5h on this path. Before the override kill
+		// fires, probe session-level liveness — an idle-alive session
+		// responds to the serve probe; a hung one does not.
+		switch d.probeDeaconSessionLiveness(sessionName) {
+		case sessionLivenessResponsive:
+			d.logger.Printf("Stuck-agent-dog: liveness gate — %s %s exceeds %s, pane quiet across %d probes YET pane-bound session responds to serve probe: idle (not hung); deferring kill (hq-xa3j)",
+				elapsedDesc, elapsed.Round(time.Minute), limitDesc, freezeCount)
+			return true
+		case sessionLivenessUnresponsive:
+			d.logger.Printf("Stuck-agent-dog: liveness gate overridden — pane frontend alive but %s %s exceeds %s, pane frozen across %d probes AND pane-bound session unresponsive; proceeding with kill (hq-xa3j)",
+				elapsedDesc, elapsed.Round(time.Minute), limitDesc, freezeCount)
+			return false
+		}
+		// Unknown probe (no service discovery, unreadable pane, zero
+		// correlated candidates): pre-hq-xa3j behavior — frozen pane across
+		// the quorum is kill evidence.
 		d.logger.Printf("Stuck-agent-dog: liveness gate overridden — pane frontend alive but %s %s exceeds %s AND pane frozen across %d consecutive probes; proceeding with kill (hq-ek6i)",
 			elapsedDesc, elapsed.Round(time.Minute), limitDesc, freezeCount)
 		return false

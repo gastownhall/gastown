@@ -2,8 +2,12 @@ package daemon
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"io"
 	"log"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -14,6 +18,8 @@ import (
 	"time"
 
 	beadsdk "github.com/steveyegge/beads"
+	"github.com/steveyegge/gastown/internal/opencode"
+	"github.com/steveyegge/gastown/internal/orphanreap"
 	"github.com/steveyegge/gastown/internal/tmux"
 )
 
@@ -149,13 +155,104 @@ func (e *livenessTestEnv) killSessionCalls() int {
 	return strings.Count(string(data), "kill-session")
 }
 
+// --- hq-xa3j test seams: the session-level liveness probe -------------------
+
+// withServeClient swaps the daemon's serve-client seam for the duration of a
+// test (the package var is shared; tests never run in parallel).
+func withServeClient(t *testing.T, fn func() (*opencode.Client, error)) {
+	t.Helper()
+	prev := newDeaconServeClient
+	newDeaconServeClient = fn
+	t.Cleanup(func() { newDeaconServeClient = prev })
+}
+
+// noServeClient returns a factory that fails to build a client (no service
+// discovery): the session probe cannot run — verdict unknown, so the gate
+// falls back to pre-hq-xa3j behavior.
+func noServeClient(t *testing.T) func() (*opencode.Client, error) {
+	t.Helper()
+	return func() (*opencode.Client, error) {
+		return nil, errors.New("no opencode service discovery (test)")
+	}
+}
+
+// fakeServeClient returns a factory backed by an httptest serve that lists
+// the given sessions. The server is closed with the test.
+func fakeServeClient(t *testing.T, sessions []opencode.SessionInfo) func() (*opencode.Client, error) {
+	t.Helper()
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/session", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if err := json.NewEncoder(w).Encode(opencode.SessionListPage{Data: sessions}); err != nil {
+			t.Errorf("fake serve: encode session list: %v", err)
+		}
+	})
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+	svc := &opencode.ServiceInfo{ID: "fake-serve", URL: srv.URL, Password: "test-password"}
+	return func() (*opencode.Client, error) {
+		return opencode.NewClientForService(svc, nil), nil
+	}
+}
+
+// deadServeClient returns a factory pointing at a serve that is closed before
+// the probe runs (connection refused): the probe's execution plane is down.
+func deadServeClient(t *testing.T) func() (*opencode.Client, error) {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	url := srv.URL
+	srv.Close() // closed before the probe: connection refused
+	svc := &opencode.ServiceInfo{ID: "dead-serve", URL: url, Password: "test-password"}
+	return func() (*opencode.Client, error) {
+		return opencode.NewClientForService(svc, nil), nil
+	}
+}
+
+// paneBoundSession builds a serve session that correlates to the pane of the
+// given frontend pid: same deacon workdir, created one second after pane
+// start (inside the correlation tolerance), like a real pane frontend.
+func paneBoundSession(t *testing.T, townRoot string, panePID int, id string) opencode.SessionInfo {
+	t.Helper()
+	start, ok := orphanreap.ProcessStartEpoch(panePID)
+	if !ok {
+		t.Fatalf("cannot read procfs start of pane pid %d", panePID)
+	}
+	s := opencode.SessionInfo{ID: id}
+	s.Location.Directory = filepath.Join(townRoot, "deacon")
+	s.Time.Created = start.Add(time.Second).UnixMilli()
+	return s
+}
+
+// newProbeTestDaemon builds a minimal daemon (config + fake tmux) for direct
+// probeDeaconSessionLiveness tests. The fake tmux reports panePID.
+func newProbeTestDaemon(t *testing.T, panePID string) *Daemon {
+	t.Helper()
+	fakeBinDir := t.TempDir()
+	writeFakeTmuxLiveness(t, fakeBinDir)
+	t.Setenv("PATH", fakeBinDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("TMUX_FAKE_PANE_PID", panePID)
+	return &Daemon{
+		config: &Config{TownRoot: t.TempDir()},
+		logger: log.New(io.Discard, "", 0),
+		tmux:   tmux.NewTmux(),
+	}
+}
+
 // TestCheckDeaconHeartbeat_LivenessGate very-stale heartbeat path: a live pane
 // frontend defers the kill within the hard cap; a dead frontend still kills;
-// past the cap the override now requires freeze evidence (hq-ek6i): an actively
-// changing pane defers (mid-turn), a pane frozen across the quorum of probes
-// kills. hq-ccc ghost-race prevention + hq-ek6i false-kill prevention.
+// past the cap the override now requires freeze evidence (hq-ek6i) AND a
+// session probe that cannot confirm responsiveness (hq-xa3j): an actively
+// changing pane defers (mid-turn), while a pane frozen across the quorum of
+// probes with no service discovery to consult kills — the pre-hq-xa3j safety
+// net must not regress into a no-kill state. The idle-alive deferral itself is
+// covered by TestCheckDeaconHeartbeat_IdleAliveDeaconNotKilled.
 func TestCheckDeaconHeartbeat_LivenessGate(t *testing.T) {
 	livePID := livePanePID(t) // sacrificial child: alive, and safe for KillSessionWithProcesses to reap
+
+	// Determinism: the session probe must not reach a real serve. With no
+	// service discovery the probe verdict is unknown and the gate keeps the
+	// pre-hq-xa3j freeze-quorum behavior.
+	withServeClient(t, noServeClient(t))
 
 	tests := []struct {
 		name         string
@@ -184,13 +281,13 @@ func TestCheckDeaconHeartbeat_LivenessGate(t *testing.T) {
 			desc:         "Dead frontend means a genuinely stuck session; the safety net must still fire",
 		},
 		{
-			name:         "very stale, frontend alive, age over hard cap, pane frozen across quorum — kill proceeds",
+			name:         "very stale, frontend alive, age over hard cap, pane frozen across quorum, session probe cannot run — kill proceeds",
 			heartbeatAge: 61 * time.Minute,
 			panePID:      livePID,
 			ticks:        2, // fake tmux capture is constant: probe 1 arms the freeze count, probe 2 meets the quorum
 			wantOverride: true,
 			wantKill:     true,
-			desc:         "A frontend alive an hour without a heartbeat AND a frozen pane is hung; the override must fire once freeze evidence accumulates (hq-ek6i)",
+			desc:         "Without a session probe to consult (no service discovery), a frontend frozen across the quorum is still killed — the safety net must not regress into a no-kill state (hq-ek6i/hq-xa3j)",
 		},
 	}
 
@@ -232,9 +329,17 @@ func TestCheckDeaconHeartbeat_LivenessGate(t *testing.T) {
 // path: after a daemon-driven Deacon restart, a live frontend defers the kill
 // while within 3x the grace period (the first heartbeat may be slow under GPU
 // latency), and past that bound the hq-ek6i freeze quorum applies: an active
-// pane defers, a pane frozen across the quorum of probes kills.
+// pane defers; a pane frozen across the quorum of probes with no session
+// probe to consult kills (the session-probe behavior is covered by
+// TestCheckDeaconHeartbeat_IdleAliveDeaconNotKilled /
+// TestCheckDeaconHeartbeat_HungDeaconKilledWhenSessionUnresponsive).
 func TestCheckDeaconHeartbeat_LivenessGatePreRestart(t *testing.T) {
 	livePID := livePanePID(t) // sacrificial child: alive, and safe for KillSessionWithProcesses to reap
+
+	// Determinism: the session probe must not reach a real serve. With no
+	// service discovery the probe verdict is unknown and the gate keeps the
+	// pre-hq-xa3j freeze-quorum behavior.
+	withServeClient(t, noServeClient(t))
 
 	tests := []struct {
 		name         string
@@ -381,6 +486,179 @@ func TestDeaconKillDeferredBound(t *testing.T) {
 		}
 		if strings.Contains(buf.String(), "liveness gate") {
 			t.Errorf("no gate logging expected with dead frontend, got: %s", buf.String())
+		}
+	})
+}
+
+// TestCheckDeaconHeartbeat_IdleAliveDeaconNotKilled is the hq-xa3j acceptance
+// test: an alive-but-idle Deacon (pane dead=0, heartbeat stale past the 3x
+// very-stale cap, pane output frozen between turns) is NOT killed when the
+// session-level liveness probe confirms the pane-bound session responds to
+// the serve — idle, not hung. Before hq-xa3j this shape was kill-looped 7x
+// in 8.5h on the freeze-probe override alone.
+func TestCheckDeaconHeartbeat_IdleAliveDeaconNotKilled(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("pane→session correlation needs procfs (Linux)")
+	}
+	livePID := livePanePID(t)
+	env := setupLivenessTest(t, livePID)
+	townRoot := env.daemon.config.TownRoot
+	writeDeaconHeartbeat(t, townRoot, 61*time.Minute) // past 3x very-stale (60m default)
+
+	panePID, err := strconv.Atoi(livePID)
+	if err != nil {
+		t.Fatalf("parse live pane pid: %v", err)
+	}
+	withServeClient(t, fakeServeClient(t, []opencode.SessionInfo{
+		paneBoundSession(t, townRoot, panePID, "ses_idle_alive"),
+	}))
+
+	// Two ticks: probe 1 arms the freeze count, probe 2 meets the quorum.
+	// The session probe must defer the kill once the quorum is reached.
+	for i := 0; i < 2; i++ {
+		env.daemon.checkDeaconHeartbeat()
+	}
+
+	out := env.logBuf.String()
+	if !strings.Contains(out, "idle (not hung); deferring kill (hq-xa3j)") {
+		t.Errorf("expected hq-xa3j idle deferral log, got:\n%s", out)
+	}
+	if env.killSessionCalls() != 0 {
+		t.Errorf("idle-alive Deacon must NOT be killed, got kill-session calls:\n%s", out)
+	}
+}
+
+// TestCheckDeaconHeartbeat_HungDeaconKilledWhenSessionUnresponsive guards the
+// other side of hq-xa3j: a genuinely hung Deacon (alive pane, frozen pane,
+// serve plane down) is STILL killed + restarted — no regression to genuine
+// stuck-agent recovery.
+func TestCheckDeaconHeartbeat_HungDeaconKilledWhenSessionUnresponsive(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("freeze-probe path needs procfs pane correlation (Linux)")
+	}
+	livePID := livePanePID(t)
+	env := setupLivenessTest(t, livePID)
+	writeDeaconHeartbeat(t, env.daemon.config.TownRoot, 61*time.Minute) // past 3x very-stale (60m default)
+	withServeClient(t, deadServeClient(t))                              // serve plane down
+
+	for i := 0; i < 2; i++ {
+		env.daemon.checkDeaconHeartbeat()
+	}
+
+	out := env.logBuf.String()
+	if !strings.Contains(out, "pane-bound session unresponsive; proceeding with kill (hq-xa3j)") {
+		t.Errorf("expected unresponsive override log, got:\n%s", out)
+	}
+	if !strings.Contains(out, "killing stuck Deacon session") {
+		t.Errorf("expected kill log, got:\n%s", out)
+	}
+	if env.killSessionCalls() == 0 {
+		t.Errorf("hung Deacon must be killed, got no kill-session call:\n%s", out)
+	}
+}
+
+// TestProbeDeaconSessionLiveness unit-tests the hq-xa3j session-level
+// liveness probe: responsive only on positive serve evidence, unresponsive
+// only on serve failure, unknown (safety-net fallback) otherwise.
+func TestProbeDeaconSessionLiveness(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("pane→session correlation needs procfs (Linux)")
+	}
+
+	t.Run("nil config — unknown", func(t *testing.T) {
+		d := &Daemon{logger: log.New(io.Discard, "", 0)}
+		if got := d.probeDeaconSessionLiveness("hq-deacon"); got != sessionLivenessUnknown {
+			t.Errorf("nil config: expected unknown, got %v", got)
+		}
+	})
+
+	t.Run("dead pane pid — unknown (procfs unreadable)", func(t *testing.T) {
+		d := newProbeTestDaemon(t, deadPanePID(t))
+		withServeClient(t, fakeServeClient(t, nil)) // serve up; pane unresolvable anyway
+		if got := d.probeDeaconSessionLiveness("hq-deacon"); got != sessionLivenessUnknown {
+			t.Errorf("dead pane: expected unknown, got %v", got)
+		}
+	})
+
+	t.Run("no service discovery — unknown", func(t *testing.T) {
+		d := newProbeTestDaemon(t, livePanePID(t))
+		withServeClient(t, noServeClient(t))
+		if got := d.probeDeaconSessionLiveness("hq-deacon"); got != sessionLivenessUnknown {
+			t.Errorf("no service discovery: expected unknown, got %v", got)
+		}
+	})
+
+	t.Run("serve unreachable — unresponsive", func(t *testing.T) {
+		d := newProbeTestDaemon(t, livePanePID(t))
+		withServeClient(t, deadServeClient(t))
+		if got := d.probeDeaconSessionLiveness("hq-deacon"); got != sessionLivenessUnresponsive {
+			t.Errorf("dead serve: expected unresponsive, got %v", got)
+		}
+	})
+
+	t.Run("serve hangs — unresponsive after timeout + retry", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			time.Sleep(150 * time.Millisecond) // slower than the probe timeout below
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer srv.Close()
+		svc := &opencode.ServiceInfo{ID: "hang-serve", URL: srv.URL, Password: "test-password"}
+		withServeClient(t, func() (*opencode.Client, error) {
+			return opencode.NewClientForService(svc, nil), nil
+		})
+		prev := deaconSessionProbeTimeout
+		deaconSessionProbeTimeout = 10 * time.Millisecond
+		t.Cleanup(func() { deaconSessionProbeTimeout = prev })
+
+		d := newProbeTestDaemon(t, livePanePID(t))
+		if got := d.probeDeaconSessionLiveness("hq-deacon"); got != sessionLivenessUnresponsive {
+			t.Errorf("hanging serve: expected unresponsive, got %v", got)
+		}
+	})
+
+	t.Run("pane-bound session present — responsive", func(t *testing.T) {
+		livePID := livePanePID(t)
+		d := newProbeTestDaemon(t, livePID)
+		panePID, err := strconv.Atoi(livePID)
+		if err != nil {
+			t.Fatalf("parse live pane pid: %v", err)
+		}
+		withServeClient(t, fakeServeClient(t, []opencode.SessionInfo{
+			paneBoundSession(t, d.config.TownRoot, panePID, "ses_bound"),
+		}))
+		if got := d.probeDeaconSessionLiveness("hq-deacon"); got != sessionLivenessResponsive {
+			t.Errorf("pane-bound session present: expected responsive, got %v", got)
+		}
+	})
+
+	t.Run("no pane-bound session — unknown", func(t *testing.T) {
+		d := newProbeTestDaemon(t, livePanePID(t))
+		// Sessions exist but none in the deacon workdir correlates to the pane.
+		other := opencode.SessionInfo{ID: "ses_other"}
+		other.Location.Directory = "/somewhere/else"
+		withServeClient(t, fakeServeClient(t, []opencode.SessionInfo{other}))
+		if got := d.probeDeaconSessionLiveness("hq-deacon"); got != sessionLivenessUnknown {
+			t.Errorf("no correlated session: expected unknown, got %v", got)
+		}
+	})
+
+	t.Run("ambiguous correlation — earliest candidate is the pane's session — responsive", func(t *testing.T) {
+		livePID := livePanePID(t)
+		d := newProbeTestDaemon(t, livePID)
+		panePID, err := strconv.Atoi(livePID)
+		if err != nil {
+			t.Fatalf("parse live pane pid: %v", err)
+		}
+		// The pane's own session plus an echo-wake artifact in the same
+		// window: the probe is read-only, so the earliest candidate (the
+		// pane's own session, per CorrelatePaneSessions ordering) still
+		// proves the serve plane responded — defer is the safe verdict.
+		withServeClient(t, fakeServeClient(t, []opencode.SessionInfo{
+			paneBoundSession(t, d.config.TownRoot, panePID, "ses_own"),
+			paneBoundSession(t, d.config.TownRoot, panePID, "ses_echo_wake"),
+		}))
+		if got := d.probeDeaconSessionLiveness("hq-deacon"); got != sessionLivenessResponsive {
+			t.Errorf("ambiguous correlation: expected responsive, got %v", got)
 		}
 	})
 }
