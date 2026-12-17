@@ -9,6 +9,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Desktop build libraries baked into the base image** — the `gastown-base`
+  image now installs `pkg-config` plus the
+  `libwayland-dev libx11-dev libxkbcommon-dev libxcursor-dev libxi-dev
+  libxrandr-dev libasound2-dev libudev-dev` development packages, so
+  in-container desktop builds (game rig `cargo --features desktop`,
+  bevy/winit) work across container recreation. Previously they existed
+  only as ephemeral container-level installs that were lost on recreate
+  (ga-j1d persistence gap). (hq-fu8q)
+
 - **Container entrypoint starts the Gas Town daemon** — `docker-entrypoint.sh`
   now runs `gt daemon start` after the workspace install/refresh step. The
   entrypoint executes on every container start (crash restart, `docker
