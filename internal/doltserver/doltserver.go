@@ -1683,10 +1683,26 @@ behavior:
 func Start(townRoot string) error {
 	config := DefaultConfig(townRoot)
 
+	fileLock, err := lockServer(townRoot, config)
+	if err != nil {
+		return err
+	}
+	if fileLock == nil {
+		return nil // another start held the lock, and the server is up
+	}
+	defer func() { _ = fileLock.Unlock() }()
+
+	return startLocked(townRoot, config)
+}
+
+// lockServer takes dolt.lock, which keeps two gt processes from starting or
+// restarting the server at once. It returns a nil lock and no error when the
+// lock stayed busy past its timeout but the server is running by then.
+func lockServer(townRoot string, config *Config) (*flock.Flock, error) {
 	// Ensure daemon directory exists
 	daemonDir := filepath.Dir(config.LogFile)
 	if err := os.MkdirAll(daemonDir, 0755); err != nil {
-		return fmt.Errorf("creating daemon directory: %w", err)
+		return nil, fmt.Errorf("creating daemon directory: %w", err)
 	}
 
 	// Acquire exclusive lock to prevent concurrent starts (same pattern as gt daemon).
@@ -1700,7 +1716,7 @@ func Start(townRoot string) error {
 		_ = os.Remove(lockFile)
 		locked, err = fileLock.TryLock()
 		if err != nil {
-			return fmt.Errorf("acquiring lock: %w", err)
+			return nil, fmt.Errorf("acquiring lock: %w", err)
 		}
 	}
 	if !locked {
@@ -1730,7 +1746,7 @@ func Start(townRoot string) error {
 			// starting Dolt successfully. If so, return nil instead of spawning a
 			// duplicate server. (gt-nkn: fix thundering herd)
 			if already, _, _ := IsRunning(townRoot); already {
-				return nil
+				return nil, nil
 			}
 			// POSIX flocks auto-release on process death. We timed out waiting,
 			// so forcibly remove the stale lock and retry once. (gt-tosjp)
@@ -1739,12 +1755,78 @@ func Start(townRoot string) error {
 			fileLock = flock.New(lockFile)
 			locked, err = fileLock.TryLock()
 			if err != nil || !locked {
-				return fmt.Errorf("another gt dolt start is in progress (lock held after recovery attempt)")
+				return nil, fmt.Errorf("another gt dolt start is in progress (lock held after recovery attempt)")
 			}
 		}
 	}
+	return fileLock, nil
+}
+
+// Steps Restart runs, swappable in tests.
+var (
+	restartStopIdleMonitorsFn = StopIdleMonitors
+	restartIsRunningFn        = IsRunning
+	restartStopFn             = Stop
+	restartKillImpostersFn    = KillImposters
+	restartListDatabasesFn    = ListDatabases
+	restartStartFn            = startLocked
+)
+
+// Restart stops the Dolt SQL server and starts it again. It takes dolt.lock
+// and stops the bd idle monitors before the old server goes down, and holds
+// the lock until the new server is up. Stopping and then calling Start left a
+// gap between the two, where an idle monitor could spawn a rogue server that
+// took the port before the canonical one started. (GH#2690)
+func Restart(townRoot string) error {
+	config := DefaultConfig(townRoot)
+
+	fileLock, err := lockServer(townRoot, config)
+	if err != nil {
+		return err
+	}
+	if fileLock == nil {
+		return fmt.Errorf("another gt dolt start is in progress (dolt.lock held)")
+	}
 	defer func() { _ = fileLock.Unlock() }()
 
+	// Stop idle-monitor processes before the server goes down. They spawn a
+	// rogue server as soon as the canonical one is unreachable.
+	if stopped := restartStopIdleMonitorsFn(townRoot); stopped > 0 {
+		fmt.Fprintf(os.Stderr, "Stopped %d idle-monitor process(es)\n", stopped)
+	}
+
+	// Step 1: Stop tracked server (if running)
+	if running, pid, _ := restartIsRunningFn(townRoot); running {
+		fmt.Printf("Stopping Dolt server (PID %d)...\n", pid)
+		if err := restartStopFn(townRoot); err != nil {
+			fmt.Fprintf(os.Stderr, "Warning: stop failed: %v (continuing with imposter kill)\n", err)
+		} else {
+			fmt.Printf("%s Stopped\n", style.Bold.Render("✓"))
+		}
+	}
+
+	// Step 2: Kill any imposters on the port
+	fmt.Println("Checking for imposter servers...")
+	if err := restartKillImpostersFn(townRoot); err != nil {
+		fmt.Fprintf(os.Stderr, "Warning: imposter kill failed: %v\n", err)
+	}
+
+	// Brief pause to let port be released
+	time.Sleep(500 * time.Millisecond)
+
+	// Step 3: Check for databases before starting
+	databases, _ := restartListDatabasesFn(townRoot)
+	if len(databases) == 0 {
+		return fmt.Errorf("no databases found in %s\nInitialize with: gt dolt init-rig <name>", config.DataDir)
+	}
+
+	// Step 4: Start the correct server
+	fmt.Println("Starting Dolt server...")
+	return restartStartFn(townRoot, config)
+}
+
+// startLocked starts the Dolt SQL server. The caller holds dolt.lock.
+func startLocked(townRoot string, config *Config) error {
 	// Stop idle-monitor processes first. These background processes auto-spawn
 	// rogue Dolt servers and will immediately respawn an imposter if we kill
 	// one without stopping the monitors. (gt-restart-race fix)
