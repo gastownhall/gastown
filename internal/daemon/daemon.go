@@ -741,6 +741,19 @@ func (d *Daemon) Run() (err error) {
 		d.logger.Printf("Quota dog ticker started (interval %v)", interval)
 	}
 
+	// Start human-wait dog ticker if configured (ga-vvw blocked-on-human
+	// push path). Zero-LLM standing job: surfaces beads explicitly marked
+	// blocked-on-human via a rolling digest bead + session-start marker.
+	var humanWaitDogTicker *time.Ticker
+	var humanWaitDogChan <-chan time.Time
+	if d.isPatrolActive("human_wait_dog") {
+		interval := humanWaitDogInterval(d.patrolConfig)
+		humanWaitDogTicker = time.NewTicker(interval)
+		humanWaitDogChan = humanWaitDogTicker.C
+		defer humanWaitDogTicker.Stop()
+		d.logger.Printf("Human-wait dog ticker started (interval %v)", interval)
+	}
+
 	// Note: PATCH-010 uses per-session hooks in deacon/manager.go (SetAutoRespawnHook).
 	// Global pane-died hooks don't fire reliably in tmux 3.2a, so we rely on the
 	// per-session approach which has been tested to work for continuous recovery.
@@ -848,6 +861,14 @@ func (d *Daemon) Run() (err error) {
 			// rotates credentials to available accounts via keychain swap.
 			if !d.isShutdownInProgress() {
 				d.runQuotaDog()
+			}
+
+		case <-humanWaitDogChan:
+			// Human-wait dog (ga-vvw) — zero-LLM blocked-on-human push path:
+			// scans stores for explicitly-marked beads, refreshes the rolling
+			// digest bead, persists state for the session-start marker.
+			if !d.isShutdownInProgress() {
+				d.runHumanWaitDog()
 			}
 
 		case <-timer.C:

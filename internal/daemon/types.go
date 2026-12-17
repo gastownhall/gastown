@@ -131,7 +131,28 @@ type PatrolsConfig struct {
 	ScheduledMaintenance *ScheduledMaintenanceConfig `json:"scheduled_maintenance,omitempty"`
 	MainBranchTest       *MainBranchTestConfig       `json:"main_branch_test,omitempty"`
 	QuotaDog             *QuotaDogConfig             `json:"quota_dog,omitempty"`
+	HumanWaitDog         *HumanWaitDogConfig         `json:"human_wait_dog,omitempty"`
 	RestartTracker       *RestartTrackerConfig       `json:"restart_tracker,omitempty"`
+}
+
+// HumanWaitDogConfig holds configuration for the human_wait_dog patrol —
+// the zero-LLM blocked-on-human push path (ga-vvw).
+type HumanWaitDogConfig struct {
+	// Enabled controls whether the push-path cycle runs. Opt-in like the
+	// other maintenance dogs: disabled unless explicitly enabled in
+	// mayor/daemon.json.
+	Enabled bool `json:"enabled"`
+
+	// IntervalStr is how often the cycle runs (default 1h).
+	IntervalStr string `json:"interval,omitempty"`
+
+	// TopN caps how many items the rolling digest bead renders (default 10).
+	// The total count is always rendered regardless of the cap.
+	TopN int `json:"top_n,omitempty"`
+
+	// StaleAfterStr is the expiry after which an unresolved item is stale
+	// and re-surfaces until resolved (default 48h).
+	StaleAfterStr string `json:"stale_after,omitempty"`
 }
 
 // DoltRemotesConfig holds configuration for the dolt_remotes patrol.
@@ -318,6 +339,16 @@ func IsPatrolEnabled(config *DaemonPatrolConfig, patrol string) bool {
 			return false
 		}
 		return config.Patrols.Mayor.Enabled
+	}
+	// human_wait_dog (ga-vvw blocked-on-human push path) is opt-in: the
+	// standing job mints/updates beads and writes daemon state, so it must
+	// not activate on code landing alone — enabling is a coordinated config
+	// change (matches the ga-vvw no-install-without-coordination rule).
+	if patrol == "human_wait_dog" {
+		if config == nil || config.Patrols == nil || config.Patrols.HumanWaitDog == nil {
+			return false
+		}
+		return config.Patrols.HumanWaitDog.Enabled
 	}
 
 	if config == nil || config.Patrols == nil {

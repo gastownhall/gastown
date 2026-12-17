@@ -9,6 +9,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Blocked-on-human push path** — beads explicitly marked `blocked-on-human`
+  can no longer sit silently in a note (the hq-3xd class of 9-day stall). New
+  zero-LLM standing job (`human_wait_dog`, opt-in via
+  `patrols.human_wait_dog` in `mayor/daemon.json`, default interval 1h) scans
+  every town store for open beads carrying the explicit marker and surfaces
+  them two ways: ONE rolling digest bead in the town store (append-only cycle
+  log, top-N cap + total count — never mints a duplicate digest bead per
+  cycle) and a one-line session-start marker wired into `gt prime`. Every item
+  carries its bead ID as correlation id, and items unresolved for >= 48h are
+  stale and re-surface oldest-first until resolved. New CLI:
+  `gt humanwait digest|list|marker|mark|unmark` (`mark`/`unmark` set/clear the
+  label explicitly — the marker is never inferred from bead text, notes, or
+  status anywhere in the system). (ga-vvw)
+
 - **Desktop build libraries baked into the base image** — the `gastown-base`
   image now installs `pkg-config` plus the
   `libwayland-dev libx11-dev libxkbcommon-dev libxcursor-dev libxi-dev
