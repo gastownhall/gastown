@@ -507,35 +507,9 @@ func runDoltRestart(cmd *cobra.Command, args []string) error {
 		return fmt.Errorf("Dolt server is remote (%s) — start/stop managed externally", config.HostPort())
 	}
 
-	// Step 1: Stop tracked server (if running)
-	running, pid, _ := doltserver.IsRunning(townRoot)
-	if running {
-		fmt.Printf("Stopping Dolt server (PID %d)...\n", pid)
-		if err := doltserver.Stop(townRoot); err != nil {
-			fmt.Fprintf(os.Stderr, "Warning: stop failed: %v (continuing with imposter kill)\n", err)
-		} else {
-			fmt.Printf("%s Stopped\n", style.Bold.Render("✓"))
-		}
-	}
-
-	// Step 2: Kill any imposters on the port
-	fmt.Println("Checking for imposter servers...")
-	if err := doltserver.KillImposters(townRoot); err != nil {
-		fmt.Fprintf(os.Stderr, "Warning: imposter kill failed: %v\n", err)
-	}
-
-	// Brief pause to let port be released
-	time.Sleep(500 * time.Millisecond)
-
-	// Step 3: Check for databases before starting
-	databases, _ := doltserver.ListDatabases(townRoot)
-	if len(databases) == 0 {
-		return fmt.Errorf("no databases found in %s\nInitialize with: gt dolt init-rig <name>", config.DataDir)
-	}
-
-	// Step 4: Start the correct server
-	fmt.Println("Starting Dolt server...")
-	if err := doltserver.Start(townRoot); err != nil {
+	// Restart holds dolt.lock from before the stop until the new server is up,
+	// so no rogue server can take the port in between. (GH#2690)
+	if err := doltserver.Restart(townRoot); err != nil {
 		return fmt.Errorf("restart failed: %w", err)
 	}
 
