@@ -3665,10 +3665,37 @@ func (t *Tmux) SetStatusFormat(session, rig, worker, role string) error {
 	return err
 }
 
+// StatusLineDisabled reports whether the per-session `gt status-line` call is turned off.
+// Each refresh of that call runs several bd and mail queries, once per attached client every
+// status-interval, which on a busy town becomes a standing multi-core load. Turn it off with
+// GT_STATUS_LINE=off, or by creating <town root>/.runtime/status-line.off (town root from
+// GT_TOWN_ROOT), which also covers sessions started from a shell that lacks the variable.
+func StatusLineDisabled() bool {
+	switch strings.ToLower(os.Getenv("GT_STATUS_LINE")) {
+	case "off", "0", "false", "no":
+		return true
+	}
+	if root := os.Getenv("GT_TOWN_ROOT"); root != "" {
+		if _, err := os.Stat(filepath.Join(root, ".runtime", "status-line.off")); err == nil {
+			return true
+		}
+	}
+	return false
+}
+
 // SetDynamicStatus configures the right side with dynamic content.
 // Uses a shell command that tmux calls periodically to get current status.
+// When StatusLineDisabled, the right side is the clock alone and refreshes slowly.
 func (t *Tmux) SetDynamicStatus(session string) error {
 	if err := validateSessionName(session); err != nil {
+		return err
+	}
+
+	if StatusLineDisabled() {
+		if _, err := t.run("set-option", "-t", session, "status-interval", "30"); err != nil {
+			return err
+		}
+		_, err := t.run("set-option", "-t", session, "status-right", "%H:%M")
 		return err
 	}
 
