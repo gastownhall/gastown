@@ -607,3 +607,25 @@ func TestClearExpired_NoResetsAt(t *testing.T) {
 		t.Errorf("expected no_reset to remain limited")
 	}
 }
+
+func TestParseResetTime_RejectsOutOfRangeTime(t *testing.T) {
+	ref := time.Date(2026, 2, 18, 10, 0, 0, 0, time.UTC)
+
+	tests := []struct {
+		name  string
+		input string
+	}{
+		{"hour 13 with pm", "13pm"},
+		{"hour 13 with timezone", "13pm (America/Los_Angeles)"},
+		{"hour 0 with am", "0am"},
+		{"minute 60", "7:60pm"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := ParseResetTime(tt.input, ref)
+			if err == nil {
+				t.Errorf("ParseResetTime(%q) = %v, want error for out-of-range time", tt.input, got)
+			}
+		})
+	}
+}
