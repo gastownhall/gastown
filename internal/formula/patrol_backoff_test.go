@@ -125,8 +125,8 @@ func TestPatrolFormulasHaveReportCycle(t *testing.T) {
 // TestPatrolFormulasHaveWispGC verifies that all three patrol formulas
 // include `bd mol wisp gc` in their inbox-check step for safe cleanup.
 //
-// Closed-wisp cleanup is safe inside active patrols. Stale open-wisp cleanup
-// belongs to reaper paths that are not running inside the active patrol molecule.
+// Cleanup is a --dry-run preview inside active patrols (ga-g2o hazard rule);
+// destructive GC belongs to the reaper dog, not to patrol sessions.
 //
 // Regression test for steveyegge/gastown#1712.
 func TestPatrolFormulasHaveWispGC(t *testing.T) {
@@ -172,9 +172,13 @@ func TestPatrolFormulasHaveWispGC(t *testing.T) {
 }
 
 // TestDeaconPatrolDoesNotRunAgeBasedWispGC verifies that the Deacon patrol
-// does not reap open step wisps from its own active patrol molecule.
+// does not reap open step wisps from its own active patrol molecule, and that
+// its closed-wisp cleanup is a NON-DESTRUCTIVE preview.
 //
 // Regression test for hq-3pp.
+// Updated for ga-g2o: cleanup must be a --dry-run preview, never --force —
+// unscoped wisp GC destroyed live merge-request wisps (ga-wisp-32g) and
+// closed MR evidence (ga-wisp-0e1); wisps are dolt_ignore, unrecoverable.
 func TestDeaconPatrolDoesNotRunAgeBasedWispGC(t *testing.T) {
 	content, err := formulasFS.ReadFile("formulas/mol-deacon-patrol.formula.toml")
 	if err != nil {
@@ -197,11 +201,54 @@ func TestDeaconPatrolDoesNotRunAgeBasedWispGC(t *testing.T) {
 		t.Fatal("deacon patrol formula: inbox-check step not found or has empty description")
 	}
 
-	if !strings.Contains(inboxDesc, "bd mol wisp gc --closed --force") {
-		t.Fatal("deacon inbox-check must keep closed-wisp cleanup")
+	if !strings.Contains(inboxDesc, "bd mol wisp gc --closed --dry-run") {
+		t.Fatal("deacon inbox-check must keep closed-wisp cleanup as a dry-run preview")
+	}
+	if strings.Contains(inboxDesc, "bd mol wisp gc --closed --force") {
+		t.Fatal("deacon inbox-check must not run destructive closed-wisp GC (ga-g2o)")
 	}
 	if strings.Contains(inboxDesc, "bd mol wisp gc --age") {
 		t.Fatal("deacon inbox-check must not run age-based wisp GC inside the active patrol")
+	}
+}
+
+// TestPatrolFormulasForbidDestructiveWispGC verifies that no patrol formula
+// prescribes destructive `bd mol wisp gc ... --force` cleanup as a command.
+//
+// ga-g2o: unscoped wisp GC destroyed live merge-request wisps (ga-wisp-32g)
+// and closed MR evidence (ga-wisp-0e1); wisps are dolt_ignore, so the loss is
+// unrecoverable. Cleanup steps must be --dry-run previews; actual cleanup
+// belongs to the reaper dog, which excludes gt:merge-request-labeled wisps.
+func TestPatrolFormulasForbidDestructiveWispGC(t *testing.T) {
+	patrolFormulas := []string{
+		"mol-witness-patrol.formula.toml",
+		"mol-deacon-patrol.formula.toml",
+		"mol-refinery-patrol.formula.toml",
+	}
+
+	for _, name := range patrolFormulas {
+		t.Run(name, func(t *testing.T) {
+			content, err := formulasFS.ReadFile("formulas/" + name)
+			if err != nil {
+				t.Fatalf("reading %s: %v", name, err)
+			}
+
+			f, err := Parse(content)
+			if err != nil {
+				t.Fatalf("parsing %s: %v", name, err)
+			}
+
+			for _, step := range f.Steps {
+				for _, line := range strings.Split(step.Description, "\n") {
+					trimmed := strings.TrimSpace(line)
+					if strings.HasPrefix(trimmed, "bd mol wisp gc") && strings.Contains(trimmed, "--force") {
+						t.Errorf("%s step %q prescribes destructive wisp GC: %q\n"+
+							"ga-g2o: patrol formulas must use --dry-run previews only.",
+							name, step.ID, trimmed)
+					}
+				}
+			}
+		})
 	}
 }
 

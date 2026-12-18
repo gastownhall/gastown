@@ -186,7 +186,7 @@ func TestReapQueryNoDatabaseNameInjection(t *testing.T) {
 	dbName := "gt"
 	parentJoin, parentWhere := parentExcludeJoin(dbName)
 	whereClause := fmt.Sprintf(
-		"w.status IN ('open', 'hooked', 'in_progress') AND w.created_at < ? AND %s", parentWhere)
+		"w.status IN ('open', 'in_progress') AND w.created_at < ? AND %s", parentWhere)
 
 	// This is the fixed query — dbName is NOT in the Sprintf args.
 	idQuery := fmt.Sprintf(
@@ -355,6 +355,197 @@ func TestScanExcludesAgentBeads(t *testing.T) {
 	}
 }
 
+// TestStaleAutoCloseExcludesAgentRoleBeads guards the ga-8v5 fix: staleness
+// auto-close closed the LIVE agent role bead ga-game-witness (gt:agent label)
+// because the label exclusion list omitted gt:agent. Both AutoClose's WHERE
+// clause and Scan's stale-candidate count must exclude gt:agent (and the
+// other infrastructure labels), and the two predicates must stay mirrored.
+func TestStaleAutoCloseExcludesAgentRoleBeads(t *testing.T) {
+	sourcePath := "reaper.go"
+	data, err := os.ReadFile(sourcePath)
+	if err != nil {
+		t.Fatalf("read %s: %v", sourcePath, err)
+	}
+	source := string(data)
+
+	scanBody := sourceBetween(t, source, "func Scan(", "func Reap(")
+	autoCloseBody := sourceBetween(t, source, "func AutoClose(", "// batchDeleteRows")
+
+	const labelList = "'gt:standing-orders', 'gt:keep', 'gt:role', 'gt:rig', 'gt:agent'"
+	for _, body := range []struct {
+		name string
+		text string
+	}{
+		{name: "Scan staleQuery", text: scanBody},
+		{name: "AutoClose whereClause", text: autoCloseBody},
+	} {
+		if !strings.Contains(body.text, labelList) {
+			t.Fatalf("%s must exclude infrastructure labels with gt:agent via %q", body.name, labelList)
+		}
+	}
+}
+
+// TestReapExcludesHookedWisps verifies that wisps with status 'hooked' are never
+// reaped and never closed as molecule steps, even if they are old, have a closed
+// parent molecule, or have no parent at all. Hooked wisps are live patrol anchors.
+func TestReapExcludesHookedWisps(t *testing.T) {
+	now := time.Now().UTC()
+	state := &fakeReaperState{
+		wisps: map[string]*fakeWisp{
+			"mol-closed":          {id: "mol-closed", status: "closed", issueType: "molecule", createdAt: now},
+			"hooked-orphan-old":   {id: "hooked-orphan-old", status: "hooked", issueType: "task", createdAt: now.Add(-48 * time.Hour)},
+			"open-orphan-old":     {id: "open-orphan-old", status: "open", issueType: "task", createdAt: now.Add(-48 * time.Hour)},
+			"hooked-mol-step-old": {id: "hooked-mol-step-old", status: "hooked", issueType: "task", createdAt: now.Add(-48 * time.Hour)},
+			"open-mol-step-old":   {id: "open-mol-step-old", status: "open", issueType: "task", createdAt: now.Add(-48 * time.Hour)},
+		},
+		deps: []fakeDep{
+			{issueID: "hooked-mol-step-old", dependsOnID: "mol-closed", depType: "parent-child"},
+			{issueID: "open-mol-step-old", dependsOnID: "mol-closed", depType: "parent-child"},
+		},
+		ops: map[int][]string{},
+	}
+	db := openFakeReaperDB(t, state)
+	t.Cleanup(func() { _ = db.Close() })
+
+	maxAge := 24 * time.Hour
+	scan, err := Scan(db, "testdb", maxAge, 7*24*time.Hour, 7*24*time.Hour, 30*24*time.Hour)
+	if err != nil {
+		t.Fatalf("Scan: %v", err)
+	}
+	if scan.MoleculeStepCandidates != 1 {
+		t.Fatalf("Scan MoleculeStepCandidates = %d, want 1", scan.MoleculeStepCandidates)
+	}
+	if scan.ReapCandidates != 1 {
+		t.Fatalf("Scan ReapCandidates = %d, want 1", scan.ReapCandidates)
+	}
+	if scan.OpenWisps != 4 {
+		t.Fatalf("Scan OpenWisps = %d, want 4 (hooked still counted as open)", scan.OpenWisps)
+	}
+
+	dryRun, err := Reap(db, "testdb", maxAge, true)
+	if err != nil {
+		t.Fatalf("dry-run Reap: %v", err)
+	}
+	if dryRun.MoleculeStepsClosed != 1 {
+		t.Fatalf("dry-run MoleculeStepsClosed = %d, want 1", dryRun.MoleculeStepsClosed)
+	}
+	if dryRun.Reaped != 1 {
+		t.Fatalf("dry-run Reaped = %d, want 1", dryRun.Reaped)
+	}
+
+	realRun, err := Reap(db, "testdb", maxAge, false)
+	if err != nil {
+		t.Fatalf("real Reap: %v", err)
+	}
+	if realRun.MoleculeStepsClosed != 1 {
+		t.Fatalf("real MoleculeStepsClosed = %d, want 1", realRun.MoleculeStepsClosed)
+	}
+	if realRun.Reaped != 1 {
+		t.Fatalf("real Reaped = %d, want 1", realRun.Reaped)
+	}
+
+	for _, id := range []string{"hooked-orphan-old", "hooked-mol-step-old"} {
+		if got := state.status(id); got != "hooked" {
+			t.Fatalf("%s status = %q, want hooked (must not be reaped)", id, got)
+		}
+	}
+	for _, id := range []string{"open-orphan-old", "open-mol-step-old"} {
+		if got := state.status(id); got != "closed" {
+			t.Fatalf("%s status = %q, want closed", id, got)
+		}
+	}
+}
+
+// TestReaperExcludesMrLabeledWisps guards the ga-g2o fix: the reaper must never
+// close or purge wisps labeled gt:merge-request. MR wisps are the durable record
+// of an open merge request; ga-wisp-32g (live queue entry) and ga-wisp-0e1
+// (closed, cited as evidence) were destroyed by unscoped wisp gc before this
+// guard existed, and wisps are dolt_ignore so the loss was unrecoverable.
+// Every destructive surface (Scan counts, Reap close path, purge delete path)
+// must carry the exclusion; the SQL-fragment validators in the fake driver
+// enforce it at query level, this test enforces it at source level.
+func TestReaperExcludesMrLabeledWisps(t *testing.T) {
+	sourcePath := "reaper.go"
+	data, err := os.ReadFile(sourcePath)
+	if err != nil {
+		t.Fatalf("read %s: %v", sourcePath, err)
+	}
+	source := string(data)
+
+	// The label constant must match the label mq_submit attaches to MR beads.
+	if !strings.Contains(source, `mrLabel = "gt:merge-request"`) {
+		t.Fatalf("reaper.go must define mrLabel = %q", "gt:merge-request")
+	}
+
+	for _, fn := range []struct {
+		name      string
+		startMark string
+		endMark   string
+	}{
+		{"Scan", "func Scan(", "func Reap("},
+		{"Reap", "func Reap(", "func closeWispsInBatches("},
+		{"purgeClosedWisps", "func purgeClosedWisps(", "func purgeOldMail("},
+	} {
+		start := strings.Index(source, fn.startMark)
+		end := strings.Index(source, fn.endMark)
+		if start == -1 || end == -1 || end <= start {
+			t.Fatalf("could not isolate %s() body in %s", fn.name, sourcePath)
+		}
+		body := source[start:end]
+		if !strings.Contains(body, "newMrExclusion") {
+			t.Fatalf("%s() must probe for the wisp_labels MR exclusion (ga-g2o)", fn.name)
+		}
+		if !strings.Contains(body, "mr.join") || !strings.Contains(body, "mr.where") {
+			t.Fatalf("%s() must interpolate the MR exclusion fragments into its queries", fn.name)
+		}
+	}
+}
+
+// TestReapDegradesWithoutWispLabelsTable verifies that a database missing the
+// wisp_labels table still scans and reaps normally: no labels can exist there,
+// so no MR wisps can exist there either, and reaping must not fail closed.
+func TestReapDegradesWithoutWispLabelsTable(t *testing.T) {
+	now := time.Now().UTC()
+	state := &fakeReaperState{
+		wisps: map[string]*fakeWisp{
+			"open-orphan-old": {id: "open-orphan-old", status: "open", issueType: "task", createdAt: now.Add(-48 * time.Hour)},
+		},
+		ops:               map[int][]string{},
+		wispLabelsMissing: true,
+	}
+	db := openFakeReaperDB(t, state)
+	t.Cleanup(func() { _ = db.Close() })
+
+	maxAge := 24 * time.Hour
+	scan, err := Scan(db, "testdb", maxAge, 7*24*time.Hour, 7*24*time.Hour, 30*24*time.Hour)
+	if err != nil {
+		t.Fatalf("Scan: %v", err)
+	}
+	if scan.ReapCandidates != 1 {
+		t.Fatalf("Scan ReapCandidates = %d, want 1", scan.ReapCandidates)
+	}
+
+	result, err := Reap(db, "testdb", maxAge, false)
+	if err != nil {
+		t.Fatalf("Reap: %v", err)
+	}
+	if result.Reaped != 1 {
+		t.Fatalf("Reap Reaped = %d, want 1", result.Reaped)
+	}
+	if got := state.status("open-orphan-old"); got != "closed" {
+		t.Fatalf("open-orphan-old status = %q, want closed", got)
+	}
+
+	// No query may reference the absent table.
+	for connID, ops := range state.ops {
+		for _, op := range ops {
+			if strings.Contains(op, "wisp_labels") {
+				t.Fatalf("conn %d issued a query referencing wisp_labels although the table is missing: %s", connID, op)
+			}
+		}
+	}
+}
+
 func TestClosedMoleculeStepReapBehavior(t *testing.T) {
 	now := time.Now().UTC()
 	state := &fakeReaperState{
@@ -491,11 +682,12 @@ type fakeDep struct {
 }
 
 type fakeReaperState struct {
-	mu       sync.Mutex
-	wisps    map[string]*fakeWisp
-	deps     []fakeDep
-	nextConn int
-	ops      map[int][]string
+	mu                sync.Mutex
+	wisps             map[string]*fakeWisp
+	deps              []fakeDep
+	nextConn          int
+	ops               map[int][]string
+	wispLabelsMissing bool // simulates a database without the wisp_labels table (ga-g2o degradation path)
 }
 
 func (s *fakeReaperState) status(id string) string {
@@ -554,7 +746,7 @@ func (s *fakeReaperState) moleculeStepCandidatesLocked() []string {
 
 func (s *fakeReaperState) isMoleculeStepCandidateLocked(id string) bool {
 	w := s.wisps[id]
-	if w == nil || !isOpenWispStatus(w.status) || w.issueType == "agent" {
+	if w == nil || !isReapableWispStatus(w.status) || w.issueType == "agent" {
 		return false
 	}
 	for _, dep := range s.deps {
@@ -578,7 +770,7 @@ func (s *fakeReaperState) isMoleculeStepCandidateLocked(id string) bool {
 func (s *fakeReaperState) staleCandidatesLocked(cutoff time.Time, excludeMoleculeSteps bool) []string {
 	var ids []string
 	for id, w := range s.wisps {
-		if !isOpenWispStatus(w.status) || w.issueType == "agent" || !w.createdAt.Before(cutoff) {
+		if !isReapableWispStatus(w.status) || w.issueType == "agent" || !w.createdAt.Before(cutoff) {
 			continue
 		}
 		if s.hasOpenParentLocked(id) {
@@ -654,31 +846,37 @@ func (c *fakeReaperConn) QueryContext(_ context.Context, query string, args []dr
 	c.state.record(c.id, "QUERY "+normalized)
 
 	switch {
+	case strings.Contains(normalized, "information_schema.tables"):
+		// tableExists probe — gates the gt:merge-request exclusion (ga-g2o).
+		if c.state.wispLabelsMissing {
+			return fakeCountRows(0), nil
+		}
+		return fakeCountRows(1), nil
 	case strings.Contains(normalized, "SELECT COUNT(*) FROM wisps w") && strings.Contains(normalized, "created_at <"):
-		if err := validateStaleWispQuery(normalized); err != nil {
+		if err := validateStaleWispQuery(normalized, !c.state.wispLabelsMissing); err != nil {
 			return nil, err
 		}
 		return fakeCountRows(len(c.state.staleCandidatesLocked(namedTime(args), strings.Contains(normalized, "closed_molecule_step.issue_id IS NULL")))), nil
 	case strings.Contains(normalized, "SELECT COUNT(*) FROM wisps w") && strings.Contains(normalized, "pm.issue_type = 'molecule'"):
-		if err := validateMoleculeStepQuery(normalized); err != nil {
+		if err := validateMoleculeStepQuery(normalized, !c.state.wispLabelsMissing); err != nil {
 			return nil, err
 		}
 		return fakeCountRows(len(c.state.moleculeStepCandidatesLocked())), nil
 	case strings.Contains(normalized, "SELECT COUNT(*) FROM wisps WHERE status IN"):
 		return fakeCountRows(c.state.openCountLocked()), nil
-	case strings.Contains(normalized, "SELECT COUNT(*) FROM wisps w WHERE w.status = 'closed'"):
+	case strings.Contains(normalized, "SELECT COUNT(*) FROM wisps w") && strings.Contains(normalized, "w.status = 'closed'"):
 		return fakeCountRows(0), nil
 	case strings.Contains(normalized, "SELECT COUNT(*) FROM issues"):
 		return fakeCountRows(0), nil
 	case strings.Contains(normalized, "SELECT COUNT(*) FROM wisp_dependencies wd"):
 		return fakeCountRows(0), nil
 	case strings.Contains(normalized, "SELECT w.id FROM wisps w") && strings.Contains(normalized, "created_at <"):
-		if err := validateStaleWispQuery(normalized); err != nil {
+		if err := validateStaleWispQuery(normalized, !c.state.wispLabelsMissing); err != nil {
 			return nil, err
 		}
 		return fakeIDRows(c.state.staleCandidatesLocked(namedTime(args), strings.Contains(normalized, "closed_molecule_step.issue_id IS NULL"))), nil
 	case strings.Contains(normalized, "SELECT w.id FROM wisps w") && strings.Contains(normalized, "pm.issue_type = 'molecule'"):
-		if err := validateMoleculeStepQuery(normalized); err != nil {
+		if err := validateMoleculeStepQuery(normalized, !c.state.wispLabelsMissing); err != nil {
 			return nil, err
 		}
 		return fakeIDRows(c.state.moleculeStepCandidatesLocked()), nil
@@ -765,12 +963,16 @@ func isOpenWispStatus(status string) bool {
 	return status == "open" || status == "hooked" || status == "in_progress"
 }
 
+func isReapableWispStatus(status string) bool {
+	return status == "open" || status == "in_progress"
+}
+
 func normalizeSQL(query string) string {
 	return strings.Join(strings.Fields(query), " ")
 }
 
-func validateMoleculeStepQuery(query string) error {
-	return requireSQL(query,
+func validateMoleculeStepQuery(query string, mrProtection bool) error {
+	required := []string{
 		"wd.issue_id",
 		"pm.id = wd.depends_on_wisp_id",
 		"wd.type = 'parent-child'",
@@ -779,12 +981,17 @@ func validateMoleculeStepQuery(query string) error {
 		"NOT EXISTS",
 		"open_dep.depends_on_external IS NOT NULL",
 		"w.issue_type != 'agent'",
-		"w.status IN ('open', 'hooked', 'in_progress')",
-	)
+		"w.status IN ('open', 'in_progress')",
+	}
+	if mrProtection {
+		// ga-g2o: gt:merge-request-labeled wisps must be excluded.
+		required = append(required, "FROM wisp_labels", mrLabelExcludeWhere)
+	}
+	return requireSQL(query, required...)
 }
 
-func validateStaleWispQuery(query string) error {
-	return requireSQL(query,
+func validateStaleWispQuery(query string, mrProtection bool) error {
+	required := []string{
 		"wd.issue_id",
 		"pw.id = wd.depends_on_wisp_id",
 		"pi.id = wd.depends_on_issue_id",
@@ -792,10 +999,16 @@ func validateStaleWispQuery(query string) error {
 		"depends_on_external IS NOT NULL",
 		"wd.type = 'parent-child'",
 		"w.issue_type != 'agent'",
+		"w.status IN ('open', 'in_progress')",
 		"w.created_at < ?",
 		"open_parent.issue_id IS NULL",
 		"closed_molecule_step.issue_id IS NULL",
-	)
+	}
+	if mrProtection {
+		// ga-g2o: gt:merge-request-labeled wisps must be excluded.
+		required = append(required, "FROM wisp_labels", mrLabelExcludeWhere)
+	}
+	return requireSQL(query, required...)
 }
 
 func requireSQL(query string, required ...string) error {

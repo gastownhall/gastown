@@ -72,7 +72,7 @@ When `await-signal` outputs `EFFORT: full`, run all steps thoroughly (normal mod
 
 The goal: idle cycles should burn ~10% of the tokens a full patrol uses."""
 formula = "mol-deacon-patrol"
-version = 14
+version = 15
 
 [vars]
 [vars.wisp_type]
@@ -105,10 +105,17 @@ id = "inbox-check"
 title = "Handle callbacks from agents"
 needs = ["heartbeat"]
 description = """
-First, clean up CLOSED wisps from previous cycles:
+First, preview CLOSED wisp cleanup from previous cycles (NON-DESTRUCTIVE preview only):
 ```bash
-bd mol wisp gc --closed --force
+bd mol wisp gc --closed --dry-run
 ```
+
+> **HAZARD RULE (ga-g2o):** Never run `bd mol wisp gc --force` from this patrol.
+> Unscoped wisp GC destroyed live merge-request wisps (ga-wisp-32g) and closed
+> MR evidence (ga-wisp-0e1); wisps are dolt_ignore, so the loss is unrecoverable.
+> Review the dry-run output and report suspicious wisps by mail instead — actual
+> cleanup belongs to the reaper dog, which excludes gt:merge-request-labeled
+> wisps since ga-g2o.
 
 > **Warning (hq-3pp):** Do not run unscoped age-based wisp GC from inside
 > this patrol. Active patrol step wisps can be older than 1h before they run;

@@ -221,6 +221,12 @@ func parentExcludeJoin(dbName string) (joinClause, whereCondition string) {
 
 const openWispStatusWhere = "w.status IN ('open', 'hooked', 'in_progress')"
 
+// reapableWispStatusWhere restricts the reaper to statuses that are actually
+// eligible for closure. Wisps with status 'hooked' are live patrol anchors
+// (e.g. deacon, witness, refinery) and must never be reaped, even if their
+// parent molecule is closed or they are older than max_age. See ga-18t.
+const reapableWispStatusWhere = "w.status IN ('open', 'in_progress')"
+
 // closedMoleculeStepSubquery selects step-wisps whose parent molecule has already closed.
 // wisp_dependencies.issue_id is the child; depends_on_wisp_id is the parent molecule.
 const closedMoleculeStepSubquery = `
@@ -245,6 +251,53 @@ func closedMoleculeStepJoin(alias string) string {
 
 func closedMoleculeStepExcludeJoin(alias string) string {
 	return fmt.Sprintf("LEFT JOIN (%s) %s ON %s.issue_id = w.id", closedMoleculeStepSubquery, alias, alias)
+}
+
+// mrLabel identifies merge-request wisp beads. MR wisps are the durable queue
+// record for open merge requests; destroying them loses merge state the
+// refinery still depends on (ga-g2o: live MQ MR wisps ga-wisp-32g and
+// ga-wisp-0e1 were destroyed by unscoped `bd mol wisp gc --force`; wisps are
+// dolt_ignore, so the loss was unrecoverable). Labels live in wisp_labels and
+// persist past close, so exclusion covers both live and closed MR wisps
+// (the close-then-purge supersede path included).
+const mrLabel = "gt:merge-request"
+
+// mrLabelExcludeJoin builds a LEFT JOIN anti-pattern selecting wisps that
+// carry mrLabel. Pair with mrLabelExcludeWhere in the WHERE clause. Callers
+// must gate on wisp_labels existence — use newMrExclusion.
+func mrLabelExcludeJoin(alias string) string {
+	return fmt.Sprintf(
+		"LEFT JOIN (SELECT DISTINCT issue_id FROM wisp_labels WHERE label = '%s') %s ON %s.issue_id = w.id",
+		mrLabel, alias, alias)
+}
+
+// mrLabelExcludeWhere is the WHERE fragment matching mrLabelExcludeJoin's alias.
+const mrLabelExcludeWhere = "mr_labels.issue_id IS NULL"
+
+// mrExclusion carries the ready-to-interpolate SQL fragments that exclude
+// gt:merge-request-labeled wisps from a reaper query. When the wisp_labels
+// table is absent both fragments are empty: no labels can exist there, so
+// there is nothing to protect and the queries stay unmodified.
+type mrExclusion struct {
+	join  string // LEFT JOIN fragment, empty when unavailable
+	where string // WHERE fragment including leading AND, empty when unavailable
+}
+
+// newMrExclusion probes for the wisp_labels table and returns the exclusion
+// fragments. Probe errors are returned to the caller (fail closed: abort the
+// destructive path rather than run it blind).
+func newMrExclusion(ctx context.Context, db *sql.DB) (mrExclusion, error) {
+	exists, err := tableExists(ctx, db, "wisp_labels")
+	if err != nil {
+		return mrExclusion{}, fmt.Errorf("check wisp_labels table: %w", err)
+	}
+	if !exists {
+		return mrExclusion{}, nil
+	}
+	return mrExclusion{
+		join:  mrLabelExcludeJoin("mr_labels"),
+		where: " AND " + mrLabelExcludeWhere,
+	}, nil
 }
 
 type sqlRunner interface {
@@ -315,10 +368,17 @@ func Scan(db *sql.DB, dbName string, maxAge, purgeAge, mailDeleteAge, staleIssue
 	parentJoin, parentWhere := parentExcludeJoin(dbName)
 	moleculeStepJoin := closedMoleculeStepJoin("closed_molecule_step")
 	moleculeStepExcludeJoin := closedMoleculeStepExcludeJoin("closed_molecule_step")
+	// Exclude gt:merge-request-labeled wisps from close/purge counts (ga-g2o):
+	// scan counts must match Reap/Purge eligibility exactly, so MR wisps are
+	// excluded here too, not only in the destructive paths.
+	mr, err := newMrExclusion(ctx, db)
+	if err != nil {
+		return nil, err
+	}
 
 	moleculeStepQuery := fmt.Sprintf(
-		"SELECT COUNT(*) FROM wisps w %s WHERE %s AND w.issue_type != 'agent'",
-		moleculeStepJoin, openWispStatusWhere)
+		"SELECT COUNT(*) FROM wisps w %s %s WHERE %s AND w.issue_type != 'agent'%s",
+		moleculeStepJoin, mr.join, reapableWispStatusWhere, mr.where)
 	if err := db.QueryRowContext(ctx, moleculeStepQuery).Scan(&result.MoleculeStepCandidates); err != nil {
 		return nil, fmt.Errorf("count molecule step candidates: %w", err)
 	}
@@ -329,8 +389,8 @@ func Scan(db *sql.DB, dbName string, maxAge, purgeAge, mailDeleteAge, staleIssue
 	// Uses LEFT JOIN anti-pattern instead of correlated EXISTS to avoid O(n*m) cost (gt-jd1z).
 	// Closed-molecule steps are counted separately above and excluded here so counts stay disjoint.
 	reapQuery := fmt.Sprintf(
-		"SELECT COUNT(*) FROM wisps w %s %s WHERE %s AND w.created_at < ? AND w.issue_type != 'agent' AND %s AND closed_molecule_step.issue_id IS NULL",
-		parentJoin, moleculeStepExcludeJoin, openWispStatusWhere, parentWhere)
+		"SELECT COUNT(*) FROM wisps w %s %s %s WHERE %s AND w.created_at < ? AND w.issue_type != 'agent' AND %s AND closed_molecule_step.issue_id IS NULL%s",
+		parentJoin, moleculeStepExcludeJoin, mr.join, reapableWispStatusWhere, parentWhere, mr.where)
 	if err := db.QueryRowContext(ctx, reapQuery, now.Add(-maxAge)).Scan(&result.ReapCandidates); err != nil {
 		return nil, fmt.Errorf("count reap candidates: %w", err)
 	}
@@ -339,7 +399,11 @@ func Scan(db *sql.DB, dbName string, maxAge, purgeAge, mailDeleteAge, staleIssue
 	// No parent check needed — closed wisps past the delete age are unconditionally purgeable.
 	// The parent check (correlated subqueries on wisp_dependencies) was causing O(n*m) query
 	// cost with 1800+ closed wisps, leading to CPU spikes and connection timeouts (gt-wvd2).
-	purgeQuery := "SELECT COUNT(*) FROM wisps w WHERE w.status = 'closed' AND w.closed_at < ?"
+	// gt:merge-request-labeled wisps are excluded (ga-g2o): closed MR wisps are cited
+	// as merge evidence and must not become purge candidates.
+	purgeQuery := fmt.Sprintf(
+		"SELECT COUNT(*) FROM wisps w %s WHERE w.status = 'closed' AND w.closed_at < ?%s",
+		mr.join, mr.where)
 	if err := db.QueryRowContext(ctx, purgeQuery, now.Add(-purgeAge)).Scan(&result.PurgeCandidates); err != nil {
 		return nil, fmt.Errorf("count purge candidates: %w", err)
 	}
@@ -359,12 +423,20 @@ func Scan(db *sql.DB, dbName string, maxAge, purgeAge, mailDeleteAge, staleIssue
 	// Same caveat: issues/dependencies tables may live on a separate Dolt instance.
 	// Convoys excluded to mirror AutoClose (hq-jnap): convoy lifecycle is
 	// tracked-bead-status driven, never staleness driven.
+	// Infrastructure labels (including gt:agent role beads) excluded to mirror
+	// AutoClose: agent beads go staleness-silent while their sessions patrol,
+	// so counting them as stale candidates reports closes auto-close must never
+	// make (ga-8v5: live gt:agent bead ga-game-witness counted AND closed).
 	staleQuery := `
 		SELECT COUNT(*) FROM issues i
 		WHERE i.status IN ('open', 'in_progress')
 		AND i.updated_at < ?
 		AND i.priority > 1
 		AND i.issue_type NOT IN ('epic', 'convoy')
+		AND i.id NOT IN (
+			SELECT DISTINCT l.issue_id FROM labels l
+			WHERE l.label IN ('gt:standing-orders', 'gt:keep', 'gt:role', 'gt:rig', 'gt:agent')
+		)
 		AND i.id NOT IN (
 			SELECT DISTINCT d.issue_id FROM dependencies d
 			INNER JOIN issues dep ON d.depends_on_issue_id = dep.id
@@ -421,19 +493,26 @@ func Reap(db *sql.DB, dbName string, maxAge time.Duration, dryRun bool) (*ReapRe
 	// identity and should not be closed by the wisp reaper regardless of age.
 	// Closed-molecule steps are closed immediately through a separate path, so stale
 	// max-age counts exclude them to keep dry-run and scan counts disjoint.
+	// Exclude gt:merge-request-labeled wisps (ga-g2o): MR wisps must survive reaping
+	// even when stale — they are the durable record of an open merge request.
+	mr, err := newMrExclusion(ctx, db)
+	if err != nil {
+		return nil, err
+	}
 	whereClause := fmt.Sprintf(
-		"%s AND w.created_at < ? AND w.issue_type != 'agent' AND %s AND closed_molecule_step.issue_id IS NULL", openWispStatusWhere, parentWhere)
+		"%s AND w.created_at < ? AND w.issue_type != 'agent' AND %s AND closed_molecule_step.issue_id IS NULL%s",
+		reapableWispStatusWhere, parentWhere, mr.where)
 
 	result := &ReapResult{Database: dbName, DryRun: dryRun}
 
 	if dryRun {
 		moleculeStepCountQuery := fmt.Sprintf(
-			"SELECT COUNT(*) FROM wisps w %s WHERE %s AND w.issue_type != 'agent'",
-			moleculeStepJoin, openWispStatusWhere)
+			"SELECT COUNT(*) FROM wisps w %s %s WHERE %s AND w.issue_type != 'agent'%s",
+			moleculeStepJoin, mr.join, reapableWispStatusWhere, mr.where)
 		if err := db.QueryRowContext(ctx, moleculeStepCountQuery).Scan(&result.MoleculeStepsClosed); err != nil {
 			return nil, fmt.Errorf("dry-run molecule step count: %w", err)
 		}
-		countQuery := fmt.Sprintf("SELECT COUNT(*) FROM wisps w %s %s WHERE %s", parentJoin, moleculeStepExcludeJoin, whereClause)
+		countQuery := fmt.Sprintf("SELECT COUNT(*) FROM wisps w %s %s %s WHERE %s", parentJoin, moleculeStepExcludeJoin, mr.join, whereClause)
 		if err := db.QueryRowContext(ctx, countQuery, cutoff).Scan(&result.Reaped); err != nil {
 			return nil, fmt.Errorf("dry-run count: %w", err)
 		}
@@ -462,8 +541,8 @@ func Reap(db *sql.DB, dbName string, maxAge time.Duration, dryRun bool) (*ReapRe
 	}()
 
 	moleculeStepIDQuery := fmt.Sprintf(
-		"SELECT w.id FROM wisps w %s WHERE %s AND w.issue_type != 'agent' LIMIT %d",
-		moleculeStepJoin, openWispStatusWhere, DefaultBatchSize)
+		"SELECT w.id FROM wisps w %s %s WHERE %s AND w.issue_type != 'agent'%s LIMIT %d",
+		moleculeStepJoin, mr.join, reapableWispStatusWhere, mr.where, DefaultBatchSize)
 	moleculeStepsClosed, err := closeWispsInBatches(ctx, conn, moleculeStepIDQuery, nil, "closed molecule steps")
 	if err != nil {
 		return nil, err
@@ -474,8 +553,8 @@ func Reap(db *sql.DB, dbName string, maxAge time.Duration, dryRun bool) (*ReapRe
 	// This avoids holding a write lock on the entire table for minutes.
 	// Uses LEFT JOIN anti-pattern instead of correlated EXISTS to avoid O(n*m) cost (gt-jd1z).
 	idQuery := fmt.Sprintf(
-		"SELECT w.id FROM wisps w %s %s WHERE %s LIMIT %d",
-		parentJoin, moleculeStepExcludeJoin, whereClause, DefaultBatchSize)
+		"SELECT w.id FROM wisps w %s %s %s WHERE %s LIMIT %d",
+		parentJoin, moleculeStepExcludeJoin, mr.join, whereClause, DefaultBatchSize)
 
 	totalReaped, err := closeWispsInBatches(ctx, conn, idQuery, []interface{}{cutoff}, "stale wisps")
 	if err != nil {
@@ -591,11 +670,21 @@ func purgeClosedWisps(db *sql.DB, dbName string, purgeAge time.Duration, dryRun 
 	deleteCutoff := time.Now().UTC().Add(-purgeAge)
 	var anomalies []Anomaly
 
+	// Exclude gt:merge-request-labeled wisps (ga-g2o): closed MR wisps are cited
+	// as merge evidence and must not be purged. Labels persist past close, so
+	// this also covers the close-then-purge supersede path (ga-wisp-0e1).
+	mr, err := newMrExclusion(ctx, db)
+	if err != nil {
+		return 0, nil, err
+	}
+
 	// Digest: count by wisp_type.
 	// No parent check — closed wisps past the delete age are unconditionally purgeable.
 	// The parent check (correlated subqueries on wisp_dependencies) was causing O(n*m)
 	// query cost with 1800+ closed wisps, leading to CPU spikes and timeouts (gt-wvd2).
-	digestQuery := "SELECT COALESCE(w.wisp_type, 'unknown') AS wtype, COUNT(*) AS cnt FROM wisps w WHERE w.status = 'closed' AND w.closed_at < ? GROUP BY wtype"
+	digestQuery := fmt.Sprintf(
+		"SELECT COALESCE(w.wisp_type, 'unknown') AS wtype, COUNT(*) AS cnt FROM wisps w %s WHERE w.status = 'closed' AND w.closed_at < ?%s GROUP BY wtype",
+		mr.join, mr.where)
 	rows, err := db.QueryContext(ctx, digestQuery, deleteCutoff)
 	if err != nil {
 		return 0, nil, fmt.Errorf("digest query: %w", err)
@@ -628,9 +717,10 @@ func purgeClosedWisps(db *sql.DB, dbName string, purgeAge time.Duration, dryRun 
 	}()
 
 	// Batch delete — simple status+age filter, no parent check needed for purge.
+	// gt:merge-request-labeled wisps excluded (ga-g2o).
 	idQuery := fmt.Sprintf(
-		"SELECT w.id FROM wisps w WHERE w.status = 'closed' AND w.closed_at < ? LIMIT %d",
-		DefaultBatchSize)
+		"SELECT w.id FROM wisps w %s WHERE w.status = 'closed' AND w.closed_at < ?%s LIMIT %d",
+		mr.join, mr.where, DefaultBatchSize)
 	auxTables := []string{"wisp_labels", "wisp_comments", "wisp_events", "wisp_dependencies"}
 
 	totalDeleted, err := batchDeleteRows(ctx, db, idQuery, deleteCutoff, "wisps", auxTables)
@@ -716,8 +806,9 @@ func purgeOldMail(db *sql.DB, dbName string, mailDeleteAge time.Duration, dryRun
 }
 
 // AutoClose closes issues that have been open with no updates past staleAge.
-// Excludes P0/P1 priority, epics, hooked/pinned issues, standing-order labels,
-// and issues with active dependencies.
+// Excludes P0/P1 priority, epics, hooked/pinned issues, standing-order and
+// infrastructure/role labels (gt:role, gt:rig, gt:agent — live agent role
+// beads, ga-8v5), and issues with active dependencies.
 func AutoClose(db *sql.DB, dbName string, staleAge time.Duration, dryRun bool) (*AutoCloseResult, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), DefaultQueryTimeout)
 	defer cancel()
@@ -736,9 +827,15 @@ func AutoClose(db *sql.DB, dbName string, staleAge time.Duration, dryRun bool) (
 		AND i.updated_at < ?
 		AND i.priority > 1
 		AND i.issue_type NOT IN ('epic', 'convoy')
+		// Agent role beads (gt:agent label: witness, refinery, deacon, dog,
+		// polecat registry beads) are long-lived infrastructure: their
+		// updated_at goes stale while the session patrols, so staleness
+		// auto-close false-positives on LIVE agents. ga-game-witness was
+		// auto-closed mid-patrol this way (ga-8v5). Exempt them here; the
+		// same predicate is mirrored in Scan's stale count.
 		AND i.id NOT IN (
 			SELECT DISTINCT l.issue_id FROM `+"`%s`"+`.labels l
-			WHERE l.label IN ('gt:standing-orders', 'gt:keep', 'gt:role', 'gt:rig')
+			WHERE l.label IN ('gt:standing-orders', 'gt:keep', 'gt:role', 'gt:rig', 'gt:agent')
 		)
 		AND i.id NOT IN (
 			SELECT DISTINCT d.issue_id FROM `+"`%s`"+`.dependencies d
