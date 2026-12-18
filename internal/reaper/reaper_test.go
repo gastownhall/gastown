@@ -130,6 +130,7 @@ func TestReaperQueriesUseTypedDependencyColumns(t *testing.T) {
 
 	scanBody := sourceBetween(t, source, "func Scan(", "func Reap(")
 	autoCloseBody := sourceBetween(t, source, "func AutoClose(", "// batchDeleteRows")
+	eligibleBody := sourceBetween(t, source, "func autoCloseEligibleWhere(", "// AutoClose closes")
 	batchDeleteBody := sourceBetween(t, source, "func batchDeleteRows(", "// ClosePluginReceiptResult")
 	schemaBody := sourceBetween(t, source, "func HasReaperSchema(", "func tableExists(")
 
@@ -142,6 +143,7 @@ func TestReaperQueriesUseTypedDependencyColumns(t *testing.T) {
 		}
 	}
 
+	// Scan and AutoClose share one stale-issue predicate, autoCloseEligibleWhere.
 	for _, body := range []struct {
 		name string
 		text string
@@ -149,15 +151,18 @@ func TestReaperQueriesUseTypedDependencyColumns(t *testing.T) {
 		{name: "Scan", text: scanBody},
 		{name: "AutoClose", text: autoCloseBody},
 	} {
-		if !strings.Contains(body.text, "d.depends_on_issue_id = dep.id") {
-			t.Fatalf("%s should join dependency blockers through depends_on_issue_id", body.name)
+		if !strings.Contains(body.text, "autoCloseEligibleWhere(dbName)") {
+			t.Fatalf("%s should select stale issues through autoCloseEligibleWhere", body.name)
 		}
-		if !strings.Contains(body.text, "SELECT DISTINCT d.depends_on_issue_id") {
-			t.Fatalf("%s should exclude blocked issues through depends_on_issue_id", body.name)
-		}
-		if !strings.Contains(body.text, "d.depends_on_issue_id IS NOT NULL") {
-			t.Fatalf("%s should guard nullable depends_on_issue_id in NOT IN subquery", body.name)
-		}
+	}
+	if !strings.Contains(eligibleBody, "d.depends_on_issue_id = dep.id") {
+		t.Fatal("autoCloseEligibleWhere should join dependency blockers through depends_on_issue_id")
+	}
+	if !strings.Contains(eligibleBody, "SELECT DISTINCT d.depends_on_issue_id") {
+		t.Fatal("autoCloseEligibleWhere should exclude blocked issues through depends_on_issue_id")
+	}
+	if !strings.Contains(eligibleBody, "d.depends_on_issue_id IS NOT NULL") {
+		t.Fatal("autoCloseEligibleWhere should guard nullable depends_on_issue_id in NOT IN subquery")
 	}
 
 	if !strings.Contains(scanBody, "wd.depends_on_wisp_id IS NOT NULL OR wd.depends_on_issue_id IS NOT NULL") {
@@ -337,6 +342,7 @@ func TestReapExcludesAgentBeads(t *testing.T) {
 // TestScanExcludesAgentBeads documents that Scan() must use the same eligibility
 // predicate as Reap() for stale open wisps. If Scan counts agent beads but Reap
 // excludes them, the operator sees scan>0 and reap=0 for the same cutoff.
+// Both use reapProtectedWhere, which excludes agent beads by type and label.
 func TestScanExcludesAgentBeads(t *testing.T) {
 	sourcePath := "reaper.go"
 	data, err := os.ReadFile(sourcePath)
@@ -350,8 +356,14 @@ func TestScanExcludesAgentBeads(t *testing.T) {
 		t.Fatalf("could not isolate Scan() body in %s", sourcePath)
 	}
 	scanBody := source[scanStart:reapStart]
-	if !strings.Contains(scanBody, "w.issue_type != 'agent'") {
-		t.Fatalf("expected Scan() eligibility to exclude agent beads, scan body was:\n%s", scanBody)
+	if got := strings.Count(scanBody, "reapProtectedWhere"); got < 2 {
+		t.Fatalf("expected Scan() molecule-step and stale counts to use reapProtectedWhere, found %d use(s); scan body was:\n%s", got, scanBody)
+	}
+	if !strings.Contains(reapProtectedTypes, "'agent'") {
+		t.Fatalf("reapProtectedTypes must exclude agent beads, got %s", reapProtectedTypes)
+	}
+	if !strings.Contains(reapProtectedLabels, "'gt:agent'") {
+		t.Fatalf("reapProtectedLabels must exclude gt:agent beads, got %s", reapProtectedLabels)
 	}
 }
 
@@ -778,7 +790,8 @@ func validateMoleculeStepQuery(query string) error {
 		"pm.status = 'closed'",
 		"NOT EXISTS",
 		"open_dep.depends_on_external IS NOT NULL",
-		"w.issue_type != 'agent'",
+		normalizeSQL(reapProtectedLabelJoin),
+		reapProtectedWhere,
 		"w.status IN ('open', 'hooked', 'in_progress')",
 	)
 }
@@ -791,7 +804,8 @@ func validateStaleWispQuery(query string) error {
 		"pi.status IN ('open', 'hooked', 'in_progress')",
 		"depends_on_external IS NOT NULL",
 		"wd.type = 'parent-child'",
-		"w.issue_type != 'agent'",
+		normalizeSQL(reapProtectedLabelJoin),
+		reapProtectedWhere,
 		"w.created_at < ?",
 		"open_parent.issue_id IS NULL",
 		"closed_molecule_step.issue_id IS NULL",
