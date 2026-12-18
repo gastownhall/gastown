@@ -2762,34 +2762,170 @@ func TestNotifyRefineryMergeReady_EmitsChannelEvent(t *testing.T) {
 	}
 }
 
-// TestHandleZombieRestart_SkipsWhenBranchAlreadyMerged verifies the aa-apw fix:
-// when a stopped polecat's branch work is already merged to origin/main (e.g.,
-// via squash-merge), the witness must NOT restart the session — restarting
-// would let the polecat re-push its pre-squash HEAD and create a duplicate MR.
-// Instead the polecat is archived.
-//
-// Not parallel: overrides the package-level verifyBranchAlreadyMerged var.
-func TestHandleZombieRestart_SkipsWhenBranchAlreadyMerged(t *testing.T) {
+// installFakeGtRecorder puts a fake `gt` (and a fake tmux with no server) on
+// PATH. The fake gt records each invocation's arguments, one line per call,
+// and exits 0. Returns the path of the call log.
+func installFakeGtRecorder(t *testing.T) string {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("fake gt recorder uses a POSIX shell script")
+	}
+	installFakeTmuxNoServer(t)
+	binDir := t.TempDir()
+	logPath := filepath.Join(binDir, "gt-calls.log")
+	script := "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '" + logPath + "'\nexit 0\n"
+	if err := os.WriteFile(filepath.Join(binDir, "gt"), []byte(script), 0o755); err != nil {
+		t.Fatalf("write fake gt: %v", err)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	return logPath
+}
+
+func readFakeGtCalls(t *testing.T, logPath string) string {
+	t.Helper()
+	data, err := os.ReadFile(logPath)
+	if err != nil && !os.IsNotExist(err) {
+		t.Fatalf("read fake gt log: %v", err)
+	}
+	return string(data)
+}
+
+// stubRecoveryCheck overrides the check-recovery probe used by the witness to
+// decide whether a polecat is safe to nuke.
+func stubRecoveryCheck(t *testing.T, output string, err error) *[]string {
+	t.Helper()
+	prev := slotOpenRecoveryCheck
+	t.Cleanup(func() { slotOpenRecoveryCheck = prev })
+	var calls []string
+	slotOpenRecoveryCheck = func(workDir, rigName, polecatName string) (string, error) {
+		calls = append(calls, rigName+"/"+polecatName)
+		return output, err
+	}
+	return &calls
+}
+
+func stubBranchAlreadyMerged(t *testing.T, merged bool) {
+	t.Helper()
 	oldVerify := verifyBranchAlreadyMerged
 	verifyBranchAlreadyMerged = func(workDir, rigName, polecatName string) (bool, error) {
-		return true, nil
+		return merged, nil
 	}
 	t.Cleanup(func() { verifyBranchAlreadyMerged = oldVerify })
+}
+
+// TestHandleZombieRestart_ArchivesWhenBranchAlreadyMergedAndSafe verifies the
+// aa-apw fix: when a stopped polecat's branch work is already merged to
+// origin/main (e.g., via squash-merge) AND check-recovery confirms nothing is
+// at risk, the witness archives the polecat instead of restarting it —
+// restarting would let the polecat re-push its pre-squash HEAD and create a
+// duplicate MR.
+//
+// Not parallel: overrides package-level vars and PATH.
+func TestHandleZombieRestart_ArchivesWhenBranchAlreadyMergedAndSafe(t *testing.T) {
+	stubBranchAlreadyMerged(t, true)
+	recoveryCalls := stubRecoveryCheck(t, `{"verdict":"SAFE_TO_NUKE"}`, nil)
+	gtLog := installFakeGtRecorder(t)
 
 	bd, _ := mockBd(
 		func(args []string) (string, error) { return "[]", nil },
 		func(args []string) error { return nil },
 	)
 
-	z := &ZombieResult{PolecatName: "scavenger", HookBead: "ma-poc.4"}
-	handleZombieRestart(bd, t.TempDir(), "testrig", "scavenger", "ma-poc.4", "has_unpushed", z)
+	z := &ZombieResult{PolecatName: "scavenger"}
+	handleZombieRestart(bd, t.TempDir(), "testrig", "scavenger", "", "clean", z)
 
-	// Action must reflect the archive decision; must NOT be a "restarted*" action.
-	if !strings.Contains(z.Action, "work-already-merged") {
-		t.Errorf("action = %q, want it to mention work-already-merged (aa-apw)", z.Action)
+	if len(*recoveryCalls) != 1 {
+		t.Fatalf("check-recovery calls = %v, want exactly one before archiving", *recoveryCalls)
 	}
-	if strings.HasPrefix(z.Action, "restarted") || strings.HasPrefix(z.Action, "restart-") {
-		t.Errorf("action = %q, polecat must not be restarted when work is already merged", z.Action)
+	if z.Action != "archived-work-already-merged (aa-apw)" {
+		t.Errorf("action = %q, want archived-work-already-merged (aa-apw)", z.Action)
+	}
+	calls := readFakeGtCalls(t, gtLog)
+	if !strings.Contains(calls, "polecat nuke testrig/scavenger") {
+		t.Errorf("gt calls = %q, want a polecat nuke for the safe, merged polecat", calls)
+	}
+	if strings.Contains(calls, "session restart") {
+		t.Errorf("gt calls = %q, archived polecat must not be restarted", calls)
+	}
+}
+
+// TestHandleZombieRestart_RestartsWhenBranchMergedButNotSafeToNuke verifies
+// that a merged branch alone is not enough to nuke (a branch with no commits
+// beyond main is trivially "merged"). If check-recovery reports work at risk
+// (hook still set, cleanup_status missing, unpushed work...) or cannot be
+// evaluated, the witness must follow restart-first and never nuke.
+//
+// Not parallel: overrides package-level vars and PATH.
+func TestHandleZombieRestart_RestartsWhenBranchMergedButNotSafeToNuke(t *testing.T) {
+	tests := []struct {
+		name          string
+		output        string
+		err           error
+		cleanupStatus string
+		hookBead      string
+	}{
+		{
+			name:          "hook still set and cleanup_status missing",
+			output:        `{"verdict":"NEEDS_RECOVERY","blockers":["has work on hook (gt-abc)","cleanup_status=<missing>"]}`,
+			cleanupStatus: "",
+			hookBead:      "",
+		},
+		{
+			name:          "unpushed work",
+			output:        `{"verdict":"NEEDS_RECOVERY","blockers":["cleanup_status=has_unpushed"]}`,
+			cleanupStatus: "has_unpushed",
+			hookBead:      "ma-poc.4",
+		},
+		{
+			name:          "MR pending in refinery",
+			output:        `{"verdict":"PENDING_MR"}`,
+			cleanupStatus: "clean",
+		},
+		{
+			name:          "work never submitted to merge queue",
+			output:        `{"verdict":"NEEDS_MQ_SUBMIT"}`,
+			cleanupStatus: "clean",
+		},
+		{
+			name:          "unparseable check-recovery output (fail closed)",
+			output:        "not json",
+			cleanupStatus: "clean",
+		},
+		{
+			name:          "check-recovery failed (fail closed)",
+			err:           fmt.Errorf("exit status 1"),
+			cleanupStatus: "clean",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			stubBranchAlreadyMerged(t, true)
+			stubRecoveryCheck(t, tt.output, tt.err)
+			gtLog := installFakeGtRecorder(t)
+
+			bd, _ := mockBd(
+				func(args []string) (string, error) { return "[]", nil },
+				func(args []string) error { return nil },
+			)
+
+			z := &ZombieResult{PolecatName: "scavenger", HookBead: tt.hookBead}
+			handleZombieRestart(bd, t.TempDir(), "testrig", "scavenger", tt.hookBead, tt.cleanupStatus, z)
+
+			calls := readFakeGtCalls(t, gtLog)
+			if strings.Contains(calls, "polecat nuke") {
+				t.Fatalf("gt calls = %q, must not nuke a polecat that check-recovery does not clear", calls)
+			}
+			if !strings.Contains(calls, "session restart testrig/scavenger") {
+				t.Errorf("gt calls = %q, want restart-first (gt session restart)", calls)
+			}
+			if strings.HasPrefix(z.Action, "archived") || strings.Contains(z.Action, "archive-failed") {
+				t.Errorf("action = %q, must not report an archive attempt", z.Action)
+			}
+			if !strings.Contains(z.Action, "archive-blocked") {
+				t.Errorf("action = %q, want it to record why archiving was skipped", z.Action)
+			}
+		})
 	}
 }
 
@@ -2804,6 +2940,7 @@ func TestHandleZombieRestart_RestartsWhenBranchNotMerged(t *testing.T) {
 		return false, nil
 	}
 	t.Cleanup(func() { verifyBranchAlreadyMerged = oldVerify })
+	gtLog := installFakeGtRecorder(t)
 
 	bd, _ := mockBd(
 		func(args []string) (string, error) { return "[]", nil },
@@ -2812,6 +2949,10 @@ func TestHandleZombieRestart_RestartsWhenBranchNotMerged(t *testing.T) {
 
 	z := &ZombieResult{PolecatName: "scavenger", HookBead: "ma-poc.4"}
 	handleZombieRestart(bd, t.TempDir(), "testrig", "scavenger", "ma-poc.4", "clean", z)
+
+	if calls := readFakeGtCalls(t, gtLog); strings.Contains(calls, "polecat nuke") {
+		t.Errorf("gt calls = %q, unmerged polecat must not be nuked", calls)
+	}
 
 	// Should NOT take the archive path.
 	if strings.Contains(z.Action, "work-already-merged") {

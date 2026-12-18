@@ -851,6 +851,17 @@ func runGTForSlotOpen(townRoot string, args ...string) (string, error) {
 }
 
 func shouldNotifyMayorSlotOpen(workDir, rigName, polecatName string) (bool, string) {
+	return recoveryVerdictSafeToNuke(workDir, rigName, polecatName)
+}
+
+// recoveryVerdictSafeToNuke asks `gt polecat check-recovery` whether the
+// polecat can be destroyed without losing work (no unfinished hooked work,
+// cleanup_status clean, nothing uncommitted/stashed/unpushed, no pending MR).
+// It fails closed: any error, unparseable output, or verdict other than
+// SAFE_TO_NUKE returns false with the reason. Shared by the SLOT_OPEN
+// notification and the zombie archive path so both apply the same
+// nuke-safety predicate.
+func recoveryVerdictSafeToNuke(workDir, rigName, polecatName string) (bool, string) {
 	output, err := slotOpenRecoveryCheck(workDir, rigName, polecatName)
 	if err != nil {
 		return false, fmt.Sprintf("check-recovery failed: %v", err)
@@ -2116,13 +2127,30 @@ func handleZombieRestart(bd *BdCli, workDir, rigName, polecatName, hookBead, cle
 	// ancestor check), do NOT restart. Restarting would let the polecat push its
 	// pre-squash HEAD and create a duplicate MR for work already in main.
 	// Instead archive the polecat — its work is done.
+	//
+	// A merged branch alone does not prove the polecat is safe to destroy: a
+	// branch with no commits beyond the default branch is trivially "merged"
+	// while work may still be on the hook or uncommitted in the worktree.
+	// Archiving is a nuke, so it must also pass the check-recovery predicate;
+	// otherwise fall through to the restart-first flow below and record why
+	// the archive was skipped.
+	archiveBlocked := ""
 	if merged, err := verifyBranchAlreadyMerged(workDir, rigName, polecatName); err == nil && merged {
-		zombie.Action = "archived-work-already-merged (aa-apw)"
-		if nukeErr := NukePolecat(bd, workDir, rigName, polecatName); nukeErr != nil {
-			zombie.Error = fmt.Errorf("archive: %w", nukeErr)
-			zombie.Action = fmt.Sprintf("archive-failed-work-already-merged: %v", nukeErr)
+		safe, reason := recoveryVerdictSafeToNuke(workDir, rigName, polecatName)
+		if safe {
+			zombie.Action = "archived-work-already-merged (aa-apw)"
+			if nukeErr := NukePolecat(bd, workDir, rigName, polecatName); nukeErr != nil {
+				zombie.Error = fmt.Errorf("archive: %w", nukeErr)
+				zombie.Action = fmt.Sprintf("archive-failed-work-already-merged: %v", nukeErr)
+			}
+			return
 		}
-		return
+		archiveBlocked = reason
+	}
+	if archiveBlocked != "" {
+		defer func() {
+			zombie.Action = fmt.Sprintf("%s; archive-blocked (work-already-merged, %s)", zombie.Action, archiveBlocked)
+		}()
 	}
 
 	// Persistence interlock (gt-qnp): check if Mayor ACP session is active before cleanup.
