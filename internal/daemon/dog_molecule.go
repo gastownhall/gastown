@@ -164,18 +164,47 @@ func (dm *dogMol) closeRemainingSteps() {
 		return
 	}
 
-	closed := 0
+	// Collect any child that is still open/hooked/in_progress.
+	var pending []string
 	for _, child := range children {
 		if child.ID == "" || child.Status == "" {
 			continue
 		}
-		// Close any child that is still open/hooked/in_progress.
 		if child.Status == "open" || child.Status == "hooked" || child.Status == "in_progress" {
-			if err := dm.closeWisp(child.ID); err != nil {
-				dm.logger.Printf("dog_molecule: closeRemainingSteps: close %s failed after %d attempts: %v", child.ID, dogCloseMaxAttempts, err)
+			pending = append(pending, child.ID)
+		}
+	}
+
+	// Formula steps block each other in sequence, and bd refuses to close a
+	// step whose blocker is still open. bd does not list children in
+	// dependency order, so closing them in list order leaves the later steps
+	// (and therefore the root) open on every run. Close in passes instead:
+	// each pass closes whatever the previous pass unblocked, until a pass
+	// makes no progress.
+	closed := 0
+	for len(pending) > 0 {
+		var stillOpen []string
+		for _, id := range pending {
+			if _, err := dm.runBd("close", id); err != nil {
+				stillOpen = append(stillOpen, id)
 			} else {
 				closed++
 			}
+		}
+		progressed := len(stillOpen) < len(pending)
+		pending = stillOpen
+		if !progressed {
+			break
+		}
+	}
+
+	// Whatever is left failed even with its sibling blockers closed; retry
+	// with backoff in case the failure was a transient Dolt error.
+	for _, id := range pending {
+		if err := dm.closeWisp(id); err != nil {
+			dm.logger.Printf("dog_molecule: closeRemainingSteps: close %s failed after %d attempts: %v", id, dogCloseMaxAttempts, err)
+		} else {
+			closed++
 		}
 	}
 	if closed > 0 {

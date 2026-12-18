@@ -1,7 +1,13 @@
 package daemon
 
 import (
+	"io"
+	"log"
+	"os"
+	"path/filepath"
 	"reflect"
+	"runtime"
+	"strings"
 	"testing"
 )
 
@@ -196,4 +202,54 @@ func TestDogMolGracefulDegradation(t *testing.T) {
 	dm.closeStep("scan")
 	dm.failStep("scan", "test failure")
 	dm.close()
+}
+
+// TestCloseRemainingStepsClosesBlockedChainInAnyOrder reproduces the dog wisp
+// leak: bd lists the steps out of dependency order and refuses to close a step
+// whose blocker is still open. Every step and the root must still end closed.
+func TestCloseRemainingStepsClosesBlockedChainInAnyOrder(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("fake bd is a shell script")
+	}
+	dir := t.TempDir()
+	state := filepath.Join(dir, "closed")
+	if err := os.WriteFile(state, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// Chain: s1 <- s2 <- s3 (s2 is blocked by s1, s3 by s2). Listed s3, s2, s1.
+	script := `#!/bin/sh
+state="` + state + `"
+is_closed() { grep -qx "$1" "$state"; }
+st() { if is_closed "$1"; then echo closed; else echo open; fi; }
+case "$1" in
+show)
+  printf '[{"id":"s3","title":"Report","status":"%s"},{"id":"s2","title":"Purge","status":"%s"},{"id":"s1","title":"Scan","status":"%s"}]' "$(st s3)" "$(st s2)" "$(st s1)"
+  ;;
+close)
+  case "$2" in
+  s2) is_closed s1 || { echo "cannot close blocked issue: s2 is blocked by [s1]" >&2; exit 1; } ;;
+  s3) is_closed s2 || { echo "cannot close blocked issue: s3 is blocked by [s2]" >&2; exit 1; } ;;
+  root) for c in s1 s2 s3; do is_closed $c || { echo "cannot close root: open child" >&2; exit 1; }; done ;;
+  esac
+  echo "$2" >> "$state"
+  ;;
+esac
+`
+	bd := filepath.Join(dir, "bd")
+	if err := os.WriteFile(bd, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	dm := &dogMol{rootID: "root", stepIDs: map[string]string{}, bdPath: bd, townRoot: dir, logger: log.New(io.Discard, "", 0)}
+	dm.close()
+
+	data, err := os.ReadFile(state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{"s1", "s2", "s3", "root"} {
+		if !strings.Contains("\n"+string(data), "\n"+id+"\n") {
+			t.Fatalf("%s was not closed; closed set:\n%s", id, data)
+		}
+	}
 }
