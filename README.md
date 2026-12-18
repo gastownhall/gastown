@@ -2,6 +2,27 @@
 
 **Multi-agent orchestration system for Claude Code, GitHub Copilot, and other AI agents with persistent work tracking**
 
+> [!TIP]
+> **For the best experience, we recommend running Gas Town as part of [Gas City](https://github.com/gastownhall/gascity).**
+>
+> Everything you use in Gas Town, including the mayor, rig workers, patrols and the dog pool, comes in Gas City's **Gastown pack**. It's the same workflow, and Gas City adds:
+>
+> - **Any mix of coding agents:** Claude Code, Codex, Gemini and more, side by side.
+> - **More ways to run:** tmux, subprocess, ACP or Kubernetes.
+> - **Active development:** new features, fixes and releases land in Gas City first.
+> - **Packs you can share and extend:** start from Gastown, then add or swap roles without forking.
+>
+> **Get started in two commands:**
+>
+> ```bash
+> brew install gascity
+> gc init ~/my-city --template gastown --default-provider claude
+> ```
+>
+> - Coming from Gas Town? [This guide](https://docs.gascity.com/getting-started/coming-from-gastown) maps every Town role, command and habit onto Gas City.
+> - The pack's source: [gastownhall/gascity-packs/gastown](https://github.com/gastownhall/gascity-packs/tree/main/gastown).
+> - Questions or problems: [Gas City issues](https://github.com/gastownhall/gascity/issues).
+
 ## Overview
 
 Gas Town is a workspace manager that lets you coordinate multiple AI coding agents (Claude Code, GitHub Copilot, Codex, Gemini, and others) working on different tasks. Instead of losing context when agents restart, Gas Town persists work state in git-backed hooks, enabling reliable multi-agent workflows.
