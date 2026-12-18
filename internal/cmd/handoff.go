@@ -320,6 +320,17 @@ func runHandoff(cmd *cobra.Command, args []string) error {
 	// Agent liveness is observable from tmux - no need to record it in bead.
 	// "Discover, don't track" principle: reality is truth, state is derived.
 
+	// Re-resolve the target pane from live tmux state (hq-eyrl): $TMUX_PANE can
+	// be a stale pane ID when the pane/window was recreated while this process
+	// kept running, which makes clear-history/set-option/respawn-pane fail with
+	// "can't find pane". If the session has no panes at all, recreate its
+	// window instead of failing — the handoff mail is already persisted above.
+	handoffPane, paneErr := resolveLiveHandoffPane(t, currentSession, pane)
+	if paneErr != nil {
+		return recreateHandoffSession(t, currentSession, restartCmd)
+	}
+	pane = handoffPane
+
 	// Clear scrollback history before respawn (resets copy-mode from [0/N] to [0/0])
 	if err := t.ClearHistory(pane); err != nil {
 		// Non-fatal - continue with respawn even if clear fails
@@ -335,6 +346,13 @@ func runHandoff(cmd *cobra.Command, args []string) error {
 		markerPath := filepath.Join(runtimeDir, constants.FileHandoffMarker)
 		_ = os.WriteFile(markerPath, []byte(currentSession), 0644)
 	}
+
+	// Record the predecessor for orphan-session termination (hq-53e/hq-ccc).
+	// The respawn preamble runs `gt handoff-reap` in the fresh pane, which
+	// terminates this session's server-side counterpart once the old frontend
+	// is confirmed dead — otherwise the session survives inside the shared
+	// opencode serve and keeps taking turns as an orphan.
+	recordPredecessorForHandoff(t, pane, currentSession, agent)
 
 	// Record handoff time for cooldown enforcement (gt-058d).
 	recordHandoffTime()
@@ -544,6 +562,12 @@ func runHandoffCycle() error {
 	// Record handoff time for cooldown enforcement (gt-058d).
 	recordHandoffTime()
 
+	// Record the predecessor for orphan-session termination (hq-53e/hq-ccc) —
+	// same mechanism as gt handoff: the cycle's respawn preamble runs
+	// `gt handoff-reap` and terminates this session's server-side counterpart
+	// once the old frontend is confirmed dead.
+	recordPredecessorForHandoff(t, pane, currentSession, sessionToGTRole(currentSession))
+
 	// Log cycle event AFTER persistence succeeds.
 	if townRoot, err := workspace.FindFromCwd(); err == nil && townRoot != "" {
 		agent := sessionToGTRole(currentSession)
@@ -566,6 +590,16 @@ func runHandoffCycle() error {
 	}
 
 	fmt.Fprintf(os.Stderr, "handoff --cycle: cycling session %s\n", currentSession)
+
+	// Re-resolve the target pane from live tmux state (hq-eyrl) — same
+	// stale-pane guard as runHandoff. The cycle's handoff mail is already
+	// persisted, so if the session has no panes we recreate its window rather
+	// than fail the cycle (the patrol loop must be able to cycle).
+	handoffPane, paneErr := resolveLiveHandoffPane(t, currentSession, pane)
+	if paneErr != nil {
+		return recreateHandoffSession(t, currentSession, restartCmd)
+	}
+	pane = handoffPane
 
 	// Set remain-on-exit so the pane survives process death during handoff
 	if err := t.SetRemainOnExit(pane, true); err != nil {
@@ -990,7 +1024,30 @@ func buildRestartCommandWithOpts(sessionName string, opts buildRestartCommandOpt
 	}
 
 	envCmd := config.PrependEnv(execPrefix+runtimeCmd, envMap)
-	return cdPrefix + envCmd, nil
+
+	// Orphan-session termination preamble (hq-53e root cause of hq-ccc).
+	// gt handoff / gt handoff --cycle record the predecessor's server-side
+	// session identity to <workDir>/.runtime/predecessor-session.json before
+	// respawning. The fresh pane's first action is to run `gt handoff-reap`
+	// against that record: once respawn-pane -k has killed the old frontend,
+	// the reaper terminates the predecessor's server-side session in the
+	// shared opencode serve — otherwise it survives as an orphan that keeps
+	// taking turns (duplicate patrols, wisp races, echo-wake chains).
+	// Strictly best-effort: output is discarded, the reaper exits 0 on every
+	// path, and a missing record is a no-op — agent startup is never blocked.
+	var preamble string
+	if runtime.GOOS != "windows" {
+		recordPath := filepath.Join(workDir, constants.DirRuntime, constants.FilePredecessorSession)
+		if !strings.ContainsRune(recordPath, '\'') {
+			reapBin, exeErr := os.Executable()
+			if exeErr != nil || reapBin == "" || strings.ContainsRune(reapBin, '\'') {
+				reapBin = "gt"
+			}
+			preamble = fmt.Sprintf("%s handoff-reap --file '%s' >/dev/null 2>&1; ", reapBin, recordPath)
+		}
+	}
+
+	return cdPrefix + preamble + envCmd, nil
 }
 
 // updateSessionEnvForHandoff updates the tmux session environment with the
@@ -1255,6 +1312,59 @@ func getSessionPane(sessionName string) (string, error) {
 		return "", fmt.Errorf("no panes found in session")
 	}
 	return lines[0], nil
+}
+
+// resolveLiveHandoffPane re-resolves the pane to cycle for a self-handoff
+// from live tmux state (hq-eyrl). $TMUX_PANE can hold a stale pane ID when
+// the pane or window was recreated while this process kept running (pane-
+// recreation races, hq-ccc family); every pane-scoped tmux call then fails
+// with "can't find pane" and the handoff cannot cycle the session. Query the
+// session's live panes and honor the env pane only if it still exists;
+// otherwise fall back to the session's first live pane. A non-nil error means
+// the session has no panes at all — the caller should recreate the session's
+// window rather than fail the handoff.
+func resolveLiveHandoffPane(t *tmux.Tmux, sessionName, envPane string) (string, error) {
+	paneIDs, err := t.ListPaneIDs(sessionName)
+	if err != nil {
+		return "", err
+	}
+	if len(paneIDs) == 0 {
+		return "", fmt.Errorf("session %q has no panes", sessionName)
+	}
+	for _, id := range paneIDs {
+		if id == envPane {
+			return id, nil
+		}
+	}
+	if envPane != "" {
+		style.PrintWarning("tracked pane %s no longer exists; cycling live pane %s instead (stale pane reference)", envPane, paneIDs[0])
+	}
+	return paneIDs[0], nil
+}
+
+// recreateHandoffSession recreates the tmux session for a handoff when the
+// session has no live panes (hq-eyrl). The handoff mail is already persisted
+// by this point, so failing here would leave the agent without a session and
+// without a cycle; recreating the window restores it. The restart command is
+// self-contained (cd + env + exec), so no prior pane context is needed.
+func recreateHandoffSession(t *tmux.Tmux, sessionName, restartCmd string) error {
+	workDir := ""
+	if cwd, err := os.Getwd(); err == nil {
+		if info, statErr := os.Stat(cwd); statErr == nil && info.IsDir() {
+			workDir = cwd
+		}
+	}
+	if workDir == "" {
+		workDir = detectTownRootFromCwd()
+	}
+	style.PrintWarning("session %s has no live panes; recreating its window for the handoff", sessionName)
+	if err := t.NewSessionWithCommand(sessionName, workDir, restartCmd); err != nil {
+		return fmt.Errorf("recreating session %q: %w", sessionName, err)
+	}
+	// The fresh session has no environment yet; re-apply the handoff session
+	// env so liveness detection (IsAgentAlive via GT_PROCESS_NAMES) works.
+	updateSessionEnvForHandoff(t, sessionName, "")
+	return nil
 }
 
 // sendHandoffMail sends a handoff mail to self and auto-hooks it.

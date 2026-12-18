@@ -191,14 +191,20 @@ func runEscalate(cmd *cobra.Command, args []string) error {
 	// Process external notification actions (email:, sms:, slack, log)
 	statuses = append(statuses, executeExternalActions(actions, escalationConfig, issue.ID, severity, description, townRoot)...)
 
-	// Log to activity feed
+	// Log to activity feed (recipient-routed: a single addressed role gets a
+	// session-addressed event — hq-35mv phase 2; multiple or unresolvable
+	// targets stay broadcast).
 	payload := events.EscalationPayload(issue.ID, agentID, strings.Join(targets, ","), description)
 	payload["severity"] = severity
 	payload["actions"] = strings.Join(actions, ",")
 	if escalateSource != "" {
 		payload["source"] = escalateSource
 	}
-	_ = events.LogFeed(events.TypeEscalationSent, agentID, payload)
+	escalationRecipient := ""
+	if len(targets) == 1 {
+		escalationRecipient = targets[0]
+	}
+	_ = logFeedToAddress(escalationRecipient, events.TypeEscalationSent, agentID, payload)
 
 	// Output
 	if escalateJSON {
@@ -523,8 +529,14 @@ func runEscalateStale(cmd *cobra.Command, args []string) error {
 				}
 			}
 
-			// Log to activity feed
-			_ = events.LogFeed(events.TypeEscalationSent, reescalatedBy, map[string]interface{}{
+			// Log to activity feed (recipient-routed: a single addressed role
+			// gets a session-addressed event — hq-35mv phase 2; multiple or
+			// unresolvable targets stay broadcast).
+			reescalationRecipient := ""
+			if len(targets) == 1 {
+				reescalationRecipient = targets[0]
+			}
+			_ = logFeedToAddress(reescalationRecipient, events.TypeEscalationSent, reescalatedBy, map[string]interface{}{
 				"escalation_id":    result.ID,
 				"reescalated":      true,
 				"old_severity":     result.OldSeverity,

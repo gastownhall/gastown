@@ -942,12 +942,15 @@ func nudgeWitness(rigName, message string) {
 	}
 
 	// Emit a file event so the witness's await-event unblocks instantly.
+	// Addressed at the witness session (hq-drek); an unregistered rig yields
+	// no recipient (broadcast) — never guess (hq-afj9 rule).
 	townRoot, _ := workspace.FindFromCwd()
 	if townRoot != "" {
-		_, _ = channelevents.EmitToTown(townRoot, "witness", "POLECAT_DONE", []string{
-			"source=polecat",
-			"message=" + message,
-		})
+		_, _ = channelevents.EmitToTownAddressed(townRoot, "witness", "POLECAT_DONE",
+			session.WitnessSessionForRig(rigName), []string{
+				"source=polecat",
+				"message=" + message,
+			})
 	}
 
 	t := tmux.NewTmux()
@@ -977,12 +980,15 @@ func nudgeRefinery(rigName, message string) {
 
 	// Emit a file event so the refinery's await-event unblocks instantly.
 	// This is the programmatic bridge between mq submit and the event system.
+	// Addressed at the refinery session (hq-drek); an unregistered rig yields
+	// no recipient (broadcast) — never guess (hq-afj9 rule).
 	townRoot, _ := workspace.FindFromCwd()
 	if townRoot != "" {
-		_, _ = channelevents.EmitToTown(townRoot, "refinery", "MQ_SUBMIT", []string{
-			"source=sling",
-			"message=" + message,
-		})
+		_, _ = channelevents.EmitToTownAddressed(townRoot, "refinery", "MQ_SUBMIT",
+			session.RefinerySessionForRig(rigName), []string{
+				"source=sling",
+				"message=" + message,
+			})
 	}
 
 	t := tmux.NewTmux()

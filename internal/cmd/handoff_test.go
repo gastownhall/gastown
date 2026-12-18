@@ -1,6 +1,7 @@
 package cmd
 
 import (
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -11,6 +12,7 @@ import (
 	"github.com/steveyegge/gastown/internal/config"
 	"github.com/steveyegge/gastown/internal/constants"
 	"github.com/steveyegge/gastown/internal/session"
+	"github.com/steveyegge/gastown/internal/tmux"
 	"github.com/steveyegge/gastown/internal/workspace"
 )
 
@@ -1049,4 +1051,106 @@ func TestEnforceHandoffCooldown(t *testing.T) {
 			t.Errorf("mayor should be exempt from cooldown, but waited %v", elapsed)
 		}
 	})
+}
+
+// newHandoffTestTmux returns a Tmux bound to a dedicated test socket so the
+// handoff pane-resolution tests never touch the user's tmux server.
+func newHandoffTestTmux(t *testing.T) *tmux.Tmux {
+	t.Helper()
+	if _, err := exec.LookPath("tmux"); err != nil {
+		t.Skip("tmux not installed")
+	}
+	socket := fmt.Sprintf("gt-handoff-test-%d", os.Getpid())
+	t.Cleanup(func() {
+		_ = exec.Command("tmux", "-L", socket, "kill-server").Run()
+	})
+	return tmux.NewTmuxWithSocket(socket)
+}
+
+// TestResolveLiveHandoffPane covers hq-eyrl: handoff must re-resolve the
+// target pane from live tmux state instead of trusting a possibly stale
+// $TMUX_PANE, and must signal (via error) when the session has no panes so
+// the caller can recreate the window instead of failing the handoff.
+func TestResolveLiveHandoffPane(t *testing.T) {
+	tm := newHandoffTestTmux(t)
+	const sessionName = "gt-handoff-resolve-test"
+	_ = tm.KillSession(sessionName)
+	if err := tm.NewSession(sessionName, ""); err != nil {
+		t.Fatalf("NewSession: %v", err)
+	}
+	t.Cleanup(func() { _ = tm.KillSession(sessionName) })
+
+	livePane, err := tm.GetPaneID(sessionName)
+	if err != nil {
+		t.Fatalf("GetPaneID: %v", err)
+	}
+
+	t.Run("live env pane is honored", func(t *testing.T) {
+		got, err := resolveLiveHandoffPane(tm, sessionName, livePane)
+		if err != nil {
+			t.Fatalf("resolveLiveHandoffPane: %v", err)
+		}
+		if got != livePane {
+			t.Errorf("got %q, want %q", got, livePane)
+		}
+	})
+
+	t.Run("stale env pane falls back to live pane", func(t *testing.T) {
+		got, err := resolveLiveHandoffPane(tm, sessionName, "%99999")
+		if err != nil {
+			t.Fatalf("resolveLiveHandoffPane: %v", err)
+		}
+		if got != livePane {
+			t.Errorf("got %q, want %q (stale pane must not be returned)", got, livePane)
+		}
+	})
+
+	t.Run("empty env pane falls back to live pane", func(t *testing.T) {
+		got, err := resolveLiveHandoffPane(tm, sessionName, "")
+		if err != nil {
+			t.Fatalf("resolveLiveHandoffPane: %v", err)
+		}
+		if got != livePane {
+			t.Errorf("got %q, want %q", got, livePane)
+		}
+	})
+
+	t.Run("missing session errors so caller can recreate", func(t *testing.T) {
+		if _, err := resolveLiveHandoffPane(tm, sessionName+"-gone", "%1"); err == nil {
+			t.Error("expected error for missing session")
+		}
+	})
+}
+
+// TestRecreateHandoffSession covers the hq-eyrl fallback: when a session has
+// no live panes, handoff recreates the session window with the restart
+// command instead of failing (the handoff mail is already persisted).
+func TestRecreateHandoffSession(t *testing.T) {
+	tm := newHandoffTestTmux(t)
+	const sessionName = "gt-handoff-recreate-test"
+	_ = tm.KillSession(sessionName)
+
+	// Session does not exist — recreate must create it and run the command.
+	if err := recreateHandoffSession(tm, sessionName, "sleep 30"); err != nil {
+		t.Fatalf("recreateHandoffSession: %v", err)
+	}
+	t.Cleanup(func() { _ = tm.KillSession(sessionName) })
+
+	has, err := tm.HasSession(sessionName)
+	if err != nil {
+		t.Fatalf("HasSession: %v", err)
+	}
+	if !has {
+		t.Fatal("expected session to exist after recreate")
+	}
+
+	// The recreated pane must be alive (command still running) and listed by
+	// resolveLiveHandoffPane — a subsequent handoff could cycle it.
+	pane, err := resolveLiveHandoffPane(tm, sessionName, "%99999")
+	if err != nil {
+		t.Fatalf("resolveLiveHandoffPane after recreate: %v", err)
+	}
+	if pane == "" {
+		t.Fatal("expected a live pane after recreate")
+	}
 }

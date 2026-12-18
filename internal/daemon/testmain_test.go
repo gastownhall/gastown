@@ -6,6 +6,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/steveyegge/gastown/internal/testutil"
 	"github.com/steveyegge/gastown/internal/tmux"
@@ -36,6 +37,11 @@ func TestMain(m *testing.M) {
 		tmuxSocket = fmt.Sprintf("gt-test-daemon-%d", os.Getpid())
 		tmux.SetDefaultSocket(tmuxSocket)
 	}
+
+	// hq-ek6i: shorten the pane-activity in-tick confirmation window. The
+	// production 3s gap exists to catch streaming output between two captures;
+	// tests exercise the change/no-change logic, not the wall-clock gap.
+	deaconPaneActivitySampleDelay = time.Millisecond
 
 	code := m.Run()
 

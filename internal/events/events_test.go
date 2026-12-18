@@ -1,8 +1,169 @@
 package events
 
 import (
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 )
+
+func TestValidateRecipient(t *testing.T) {
+	tests := []struct {
+		name      string
+		recipient string
+		wantErr   bool
+	}{
+		{name: "valid session name", recipient: "hq-dog-alpha"},
+		{name: "valid with surrounding space", recipient: " hq-deacon "},
+		{name: "empty", recipient: "", wantErr: true},
+		{name: "whitespace only", recipient: "   ", wantErr: true},
+		{name: "newline", recipient: "hq-dog\nalpha", wantErr: true},
+		{name: "carriage return", recipient: "hq-dog\ralpha", wantErr: true},
+		{name: "too long", recipient: strings.Repeat("x", maxRecipientLen+1), wantErr: true},
+		{name: "exactly max length", recipient: strings.Repeat("x", maxRecipientLen)},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			err := ValidateRecipient(tt.recipient)
+			if (err != nil) != tt.wantErr {
+				t.Errorf("ValidateRecipient(%q) error = %v, wantErr %v", tt.recipient, err, tt.wantErr)
+			}
+		})
+	}
+}
+
+func TestRecipientMatches(t *testing.T) {
+	tests := []struct {
+		name           string
+		eventRecipient string
+		waiter         string
+		want           bool
+	}{
+		{name: "exact match", eventRecipient: "hq-dog-alpha", waiter: "hq-dog-alpha", want: true},
+		{name: "case-insensitive", eventRecipient: "HQ-DOG-ALPHA", waiter: "hq-dog-alpha", want: true},
+		{name: "trim both sides", eventRecipient: " hq-dog-alpha ", waiter: " hq-dog-alpha ", want: true},
+		{name: "different sessions", eventRecipient: "hq-deacon", waiter: "hq-dog-alpha", want: false},
+		{name: "empty event recipient is broadcast (no match)", eventRecipient: "", waiter: "hq-dog-alpha", want: false},
+		{name: "empty waiter never matches", eventRecipient: "hq-dog-alpha", waiter: "", want: false},
+		{name: "both empty never matches", eventRecipient: "", waiter: "", want: false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := RecipientMatches(tt.eventRecipient, tt.waiter); got != tt.want {
+				t.Errorf("RecipientMatches(%q, %q) = %v, want %v", tt.eventRecipient, tt.waiter, got, tt.want)
+			}
+		})
+	}
+}
+
+func TestEventRecipientJSON(t *testing.T) {
+	// Targeted event: recipient present on the wire.
+	data, err := json.Marshal(Event{
+		Timestamp: "2026-01-01T00:00:00Z",
+		Type:      TypeNudge,
+		Actor:     "deacon",
+		Recipient: "hq-dog-alpha",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(data), `"recipient":"hq-dog-alpha"`) {
+		t.Errorf("targeted event missing recipient field: %s", data)
+	}
+
+	// Broadcast event: recipient omitted (wire-compatible with old readers).
+	data, err = json.Marshal(Event{
+		Timestamp: "2026-01-01T00:00:00Z",
+		Type:      TypeSling,
+		Actor:     "deacon",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(data), "recipient") {
+		t.Errorf("broadcast event should omit recipient field: %s", data)
+	}
+
+	// Legacy line (no recipient) unmarshals to empty recipient.
+	var ev Event
+	if err := json.Unmarshal([]byte(`{"ts":"2026-01-01","source":"gt","type":"sling","actor":"deacon","visibility":"feed"}`), &ev); err != nil {
+		t.Fatal(err)
+	}
+	if ev.Recipient != "" {
+		t.Errorf("legacy event recipient = %q, want empty", ev.Recipient)
+	}
+}
+
+func TestLogTo_RejectsInvalidRecipient(t *testing.T) {
+	// Validation happens before any file I/O, so this works outside a
+	// workspace: an invalid recipient must error, never write.
+	err := LogTo("", TypeNudge, "deacon", nil, VisibilityFeed)
+	if err == nil {
+		t.Error("LogTo with empty recipient: expected error")
+	}
+	if !strings.Contains(err.Error(), "invalid recipient") {
+		t.Errorf("error should mention invalid recipient: %v", err)
+	}
+
+	err = LogFeedTo("hq-dog\nalpha", TypeNudge, "deacon", nil)
+	if err == nil {
+		t.Error("LogFeedTo with newline recipient: expected error")
+	}
+}
+
+func TestLogTo_WritesRecipientOnWire(t *testing.T) {
+	// Set up a throwaway workspace (mayor/town.json marker) so write()
+	// resolves a town root and appends to .events.jsonl.
+	townRoot := t.TempDir()
+	mayorDir := filepath.Join(townRoot, "mayor")
+	if err := os.MkdirAll(mayorDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(mayorDir, "town.json"), []byte(`{}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(townRoot)
+
+	if err := LogFeedTo("hq-dog-alpha", TypeNudge, "deacon", MailPayload("deacon/dogs/alpha", "test")); err != nil {
+		t.Fatalf("LogFeedTo: %v", err)
+	}
+	if err := LogFeed(TypeSling, "deacon", SlingPayload("hq-1", "mayor")); err != nil {
+		t.Fatalf("LogFeed: %v", err)
+	}
+
+	data, err := os.ReadFile(filepath.Join(townRoot, EventsFile))
+	if err != nil {
+		t.Fatalf("reading events file: %v", err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(data)), "\n")
+	if len(lines) != 2 {
+		t.Fatalf("expected 2 event lines, got %d: %s", len(lines), data)
+	}
+
+	var targeted, broadcast Event
+	if err := json.Unmarshal([]byte(lines[0]), &targeted); err != nil {
+		t.Fatal(err)
+	}
+	if targeted.Recipient != "hq-dog-alpha" {
+		t.Errorf("targeted event recipient = %q, want hq-dog-alpha", targeted.Recipient)
+	}
+	if !RecipientMatches(targeted.Recipient, "hq-dog-alpha") {
+		t.Error("targeted event should match its recipient")
+	}
+
+	if err := json.Unmarshal([]byte(lines[1]), &broadcast); err != nil {
+		t.Fatal(err)
+	}
+	if broadcast.Recipient != "" {
+		t.Errorf("broadcast event recipient = %q, want empty", broadcast.Recipient)
+	}
+	if RecipientMatches(broadcast.Recipient, "hq-dog-alpha") {
+		t.Error("broadcast event must not match any specific recipient")
+	}
+}
 
 func TestSlingPayload(t *testing.T) {
 	p := SlingPayload("gt-123", "gastown")

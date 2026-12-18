@@ -13,6 +13,7 @@
 package nudge
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -48,10 +49,43 @@ func pollerPidFile(townRoot, session string) string {
 	return filepath.Join(pollerPidDir(townRoot), safe+".pid")
 }
 
+// ErrSpawnRefusedTestBinary is returned by StartPoller when the current
+// executable is a Go test binary. Under `go test`, os.Executable() resolves
+// to the <pkg>.test binary; spawning it detached as "gt nudge-poller <s>"
+// does NOT dispatch a subcommand — the testing framework ignores positional
+// args and re-runs the whole suite, and every copy can spawn more copies.
+// That fork bomb orphaned ~800 daemon.test processes (27.5GB RSS, cgroup
+// OOM) during a 2026-12-16 live-container test run (hq-vnpp).
+var ErrSpawnRefusedTestBinary = errors.New("refusing to spawn nudge poller from test binary")
+
+// isTestBinary reports whether path names a Go test binary. `go test`
+// compiles each package's test binary as <pkg>.test (or <pkg>.test.exe on
+// Windows).
+func isTestBinary(path string) bool {
+	base := strings.TrimSuffix(filepath.Base(path), ".exe")
+	return strings.HasSuffix(base, ".test")
+}
+
 // StartPoller launches a background `gt nudge-poller <session>` process.
 // The process is detached (Setpgid) so it survives the caller's exit.
 // Returns the PID of the launched process, or an error.
+//
+// It refuses to spawn when the current executable is a test binary
+// (ErrSpawnRefusedTestBinary) — see that error for the fork-bomb rationale.
+// All production callers treat StartPoller errors as non-fatal warnings,
+// so the refusal degrades to "nudges are delayed", never a crash.
 func StartPoller(townRoot, session string) (int, error) {
+	// Find the gt binary first and refuse test-binary self-spawn (hq-vnpp):
+	// fail before creating any poller state so a refused spawn leaves no
+	// trace behind.
+	gtBin, err := os.Executable()
+	if err != nil {
+		return 0, fmt.Errorf("finding gt binary: %w", err)
+	}
+	if isTestBinary(gtBin) {
+		return 0, fmt.Errorf("%w: %s", ErrSpawnRefusedTestBinary, gtBin)
+	}
+
 	pidDir := pollerPidDir(townRoot)
 	if err := os.MkdirAll(pidDir, 0755); err != nil {
 		return 0, fmt.Errorf("creating poller pid dir: %w", err)
@@ -60,12 +94,6 @@ func StartPoller(townRoot, session string) (int, error) {
 	// Check if a poller is already running for this session.
 	if pid, alive := pollerAlive(townRoot, session); alive {
 		return pid, nil // already running
-	}
-
-	// Find the gt binary.
-	gtBin, err := os.Executable()
-	if err != nil {
-		return 0, fmt.Errorf("finding gt binary: %w", err)
 	}
 
 	cmd := buildPollerCommand(gtBin, townRoot, session)

@@ -695,6 +695,17 @@ func runDone(cmd *cobra.Command, args []string) (retErr error) {
 	polecatName := worktree.polecatName
 	sender := worktree.actor
 
+	// Stopped-state resumer-triple duty (spec R4): a COMPLETED gt done ends
+	// the polecat session. If deadline-bearing work is left without an
+	// external resumer triple, name the violation (best-effort, non-fatal —
+	// the wake-gap audit + deacon re-fire are the backstop). Failed/deferred/
+	// escalated paths preserve the session for recovery, so they are exempt.
+	if exitType == ExitCompleted {
+		checkStoppedStateDeadlineWork(townRoot,
+			fmt.Sprintf("%s/polecats/%s", rigName, polecatName),
+			fmt.Sprintf("%s/%s", rigName, polecatName))
+	}
+
 	g := git.NewGit(cwd)
 
 	branch, err := g.CurrentBranch()
@@ -2732,8 +2743,18 @@ func stripOverlayCLAUDEmd(g *git.Git, defaultBranch, baseRef string) bool {
 // operation but are never deleted, accumulating hundreds of rows that pollute
 // bd ready/list output. (hq-6161m)
 //
+// Provenance (hq-tq8q): the bd subprocess records every wisp deletion to the
+// durable .beads/interactions.jsonl audit log (wisp rows are dolt_ignore'd, so
+// that log is the only record of who deleted them). We tag this call with
+// BD_PROVENANCE_ORIGIN=gt-done so an auditor can distinguish a gt-done-triggered
+// purge from a manual `bd purge`. The marker is unset immediately after the
+// synchronous call so it cannot leak to other bd invocations.
+//
 // Best-effort: errors are logged but don't block gt done completion.
 func purgeClosedEphemeralBeads(bd *beads.Beads) {
+	os.Setenv("BD_PROVENANCE_ORIGIN", "gt-done") //nolint:gosec // fixed provenance marker, not user input
+	defer os.Unsetenv("BD_PROVENANCE_ORIGIN")
+
 	out, err := bd.Run("purge", "--force", "--quiet")
 	if err != nil {
 		// Non-fatal: purge failure shouldn't block session completion

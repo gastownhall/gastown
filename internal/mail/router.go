@@ -697,11 +697,20 @@ func (r *Router) resolveAgentsByRig(rig string) ([]string, error) {
 }
 
 // queryAgents queries agent beads using bd list with description filtering.
-// Searches both town-level and rig-level beads to find all agents.
+//
+// ROUTING (ga-d6v item 4 / hq-1xbt): agent beads live in the town/hq DB by
+// design (beads.ForAgentBead), so the town query below is the authoritative
+// read and runs FIRST — town-only agent beads are never missed. The per-rig
+// sweep that follows is a legacy safety net for pre-migration rig-placed
+// agent beads; for a town that has completed the migration every rig query
+// returns empty (measured: 21x game via /tmp/bd-wrapper.log). Empty rig
+// results are an expected, handled outcome: errors are skipped per-rig and
+// results are deduplicated by ID below. Do not reorder — the town read must
+// stay first so mail routing degrades gracefully if a rig DB is unavailable.
 func (r *Router) queryAgents(descContains string) []*agentBead {
 	var allAgents []*agentBead
 
-	// Query town-level beads
+	// Query town-level beads (authoritative: agent beads are town-placed)
 	townBeadsDir := r.resolveBeadsDir()
 	townAgents, err := r.queryAgentsInDir(townBeadsDir, descContains)
 	if err != nil {
@@ -710,7 +719,8 @@ func (r *Router) queryAgents(descContains string) []*agentBead {
 	}
 	allAgents = append(allAgents, townAgents...)
 
-	// Also query rig-level beads via routes.jsonl
+	// Legacy fallback: query rig-level beads via routes.jsonl. Normally empty
+	// (agent beads are town-placed); kept for pre-migration rig-placed beads.
 	if r.townRoot != "" {
 		routesDir := filepath.Join(r.townRoot, ".beads")
 		routes, routeErr := beads.LoadRoutes(routesDir)
@@ -1188,7 +1198,10 @@ func (r *Router) sendToSingle(msg *Message) error {
 		MsgType:  string(msg.Type),
 	}, err)
 	if err != nil {
-		return fmt.Errorf("sending message: %w", err)
+		// Include the target store so store-init failures (e.g. "database not
+		// initialized: issue_prefix config is missing") identify WHERE the
+		// problem is, not just that bd failed (hq-ntrc).
+		return fmt.Errorf("sending message to %s: %w (beads store: %s)", toIdentity, err, beadsDir)
 	}
 
 	// Notify recipient if they have an active session (best-effort notification).

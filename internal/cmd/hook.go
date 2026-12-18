@@ -425,8 +425,9 @@ func runHook(_ *cobra.Command, args []string) error {
 		fmt.Printf("  Use 'gt hook' to see hook status\n")
 	}
 
-	// Log hook event to activity feed (non-fatal)
-	if err := events.LogFeed(events.TypeHook, agentID, events.HookPayload(beadID)); err != nil {
+	// Log hook event to activity feed (non-fatal; recipient-routed: addressed
+	// to the hooked target's session — hq-35mv phase 2, unresolved → broadcast)
+	if err := logFeedToAddress(agentID, events.TypeHook, agentID, events.HookPayload(beadID)); err != nil {
 		fmt.Fprintf(os.Stderr, "%s Warning: failed to log hook event: %v\n", style.Dim.Render("⚠"), err)
 	}
 

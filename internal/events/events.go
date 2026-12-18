@@ -2,6 +2,23 @@
 //
 // Events are written to ~/gt/.events.jsonl (raw audit log) and later
 // curated by the feed daemon into ~/.feed.jsonl (user-facing).
+//
+// # Recipient routing
+//
+// The events file is a shared broadcast stream: every waiter watching it
+// (e.g. "gt mol await-signal") wakes on any appended line. Events MAY carry
+// a first-class Recipient that names the session the event is addressed to
+// (conventionally the recipient's tmux session name, matching $GT_SESSION).
+//
+//   - Recipient == "" (the default): broadcast — wakes every watcher.
+//   - Recipient set: targeted — only waiters whose identity matches the
+//     recipient should act on it (see RecipientMatches).
+//
+// The recipient field is advisory routing metadata on the same audit stream;
+// feed curators, seance, and TUI readers ignore it. Producers use LogTo /
+// LogFeedTo to address an event; consumers filter in waitForEventsFile.
+// Wire compatibility is preserved: the field is omitempty and older readers
+// tolerate its absence (and newer readers tolerate its presence).
 package events
 
 import (
@@ -9,6 +26,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/gofrs/flock"
@@ -21,8 +39,48 @@ type Event struct {
 	Source     string                 `json:"source"`
 	Type       string                 `json:"type"`
 	Actor      string                 `json:"actor"`
+	Recipient  string                 `json:"recipient,omitempty"` // addressed session; empty = broadcast
 	Payload    map[string]interface{} `json:"payload,omitempty"`
 	Visibility string                 `json:"visibility"`
+}
+
+// maxRecipientLen caps recipient identifiers so a malformed producer cannot
+// write unbounded routing metadata into the shared stream.
+const maxRecipientLen = 256
+
+// ValidateRecipient checks that a recipient identifier is safe to embed in
+// an event. Empty/whitespace-only, over-long, or newline-bearing values are
+// rejected (newline-bearing values would corrupt line-oriented tooling even
+// though JSON escaping keeps the file structurally valid).
+func ValidateRecipient(recipient string) error {
+	r := strings.TrimSpace(recipient)
+	if r == "" {
+		return fmt.Errorf("recipient must not be empty")
+	}
+	if len(r) > maxRecipientLen {
+		return fmt.Errorf("recipient too long (max %d characters)", maxRecipientLen)
+	}
+	if strings.ContainsAny(r, "\r\n") {
+		return fmt.Errorf("recipient must not contain newlines")
+	}
+	return nil
+}
+
+// RecipientMatches reports whether an event's recipient field addresses the
+// given waiter identity. Both sides are trimmed and the comparison is
+// case-insensitive (session names are canonically lowercase, but producers
+// and operators may not agree on case).
+//
+// An empty eventRecipient means the event is a broadcast: it addresses no
+// specific waiter and RecipientMatches returns false — broadcast wake policy
+// (inclusive vs. strict) is the caller's decision, not this helper's.
+func RecipientMatches(eventRecipient, waiter string) bool {
+	e := strings.TrimSpace(eventRecipient)
+	w := strings.TrimSpace(waiter)
+	if e == "" || w == "" {
+		return false
+	}
+	return strings.EqualFold(e, w)
 }
 
 // Visibility levels for events.
@@ -55,9 +113,9 @@ const (
 	TypeMassDeath    = "mass_death"    // Multiple sessions died in short window
 
 	// Witness patrol events
-	TypePatrolStarted   = "patrol_started"
-	TypePolecatChecked  = "polecat_checked"
-	TypePolecatNudged   = "polecat_nudged"
+	TypePatrolStarted    = "patrol_started"
+	TypePolecatChecked   = "polecat_checked"
+	TypePolecatNudged    = "polecat_nudged"
 	TypeEscalationSent   = "escalation_sent"
 	TypeEscalationAcked  = "escalation_acked"
 	TypeEscalationClosed = "escalation_closed"
@@ -70,10 +128,16 @@ const (
 	TypeMergeSkipped = "merge_skipped"
 
 	// Scheduler events
-	TypeSchedulerEnqueue        = "scheduler_enqueue"         // Bead scheduled for deferred dispatch
-	TypeSchedulerDispatch       = "scheduler_dispatch"        // Bead dispatched from scheduler
-	TypeSchedulerDispatchFailed = "scheduler_dispatch_failed" // Bead dispatch failed (requeued)
-	TypeSchedulerCloseRetry     = "scheduler_close_retry"     // Context close needed last-resort attempt
+	TypeSchedulerEnqueue         = "scheduler_enqueue"          // Bead scheduled for deferred dispatch
+	TypeSchedulerDispatch        = "scheduler_dispatch"         // Bead dispatched from scheduler
+	TypeSchedulerDispatchFailed  = "scheduler_dispatch_failed"  // Bead dispatch failed (requeued)
+	TypeSchedulerCloseRetry      = "scheduler_close_retry"      // Context close needed last-resort attempt
+	TypeSchedulerCapacityStarved = "scheduler_capacity_starved" // Ready beads blocked by capacity with no verifiable live occupancy (hq-gs3g)
+	// PolecatAgentBeadMissing flags a degraded capacity census: polecat dirs
+	// whose agent beads are absent from the town/hq DB even after the ID-route
+	// fallback; those polecats are counted recovery-blocked on unknown cleanup
+	// state (ga-d6v scope #2, ga-zbi residual).
+	TypePolecatAgentBeadMissing = "polecat_agent_bead_missing"
 )
 
 // EventsFile is the name of the raw events log.
@@ -102,6 +166,34 @@ func LogFeed(eventType, actor string, payload map[string]interface{}) error {
 // LogAudit is a convenience wrapper for audit-only events.
 func LogAudit(eventType, actor string, payload map[string]interface{}) error {
 	return Log(eventType, actor, payload, VisibilityAudit)
+}
+
+// LogTo writes an event addressed to a specific recipient (first-class
+// recipient routing). The recipient names the intended consuming session —
+// conventionally its tmux session name ($GT_SESSION) — so recipient-aware
+// waiters can ignore the event unless it is theirs.
+//
+// An empty recipient is rejected: use Log for broadcast events. This keeps
+// "addressed" and "broadcast" unambiguous on the wire.
+func LogTo(recipient, eventType, actor string, payload map[string]interface{}, visibility string) error {
+	if err := ValidateRecipient(recipient); err != nil {
+		return fmt.Errorf("logging %s event: invalid recipient: %w", eventType, err)
+	}
+	event := Event{
+		Timestamp:  time.Now().UTC().Format(time.RFC3339),
+		Source:     "gt",
+		Type:       eventType,
+		Actor:      actor,
+		Recipient:  strings.TrimSpace(recipient),
+		Payload:    payload,
+		Visibility: visibility,
+	}
+	return write(event)
+}
+
+// LogFeedTo is a convenience wrapper for feed-visible targeted events.
+func LogFeedTo(recipient, eventType, actor string, payload map[string]interface{}) error {
+	return LogTo(recipient, eventType, actor, payload, VisibilityFeed)
 }
 
 // write appends an event to the events file.
@@ -366,5 +458,30 @@ func SchedulerDispatchFailedPayload(beadID, rig, errMsg string) map[string]inter
 		"bead":  beadID,
 		"rig":   rig,
 		"error": errMsg,
+	}
+}
+
+// SchedulerCapacityStarvedPayload creates a payload for capacity-starvation
+// alarm events (hq-gs3g): ready beads are blocked because capacity reads 0
+// while no live session / pending MR / reservation explains the occupancy.
+func SchedulerCapacityStarvedPayload(readyCount, max, working, recoveryBlocked, pendingMR, activeSessions int, readyBeads []string) map[string]interface{} {
+	return map[string]interface{}{
+		"ready_count":      readyCount,
+		"ready_beads":      readyBeads,
+		"max":              max,
+		"working":          working,
+		"recovery_blocked": recoveryBlocked,
+		"pending_mr":       pendingMR,
+		"active_sessions":  activeSessions,
+	}
+}
+
+// PolecatAgentBeadMissingPayload reports the degraded-census anomaly: which
+// polecat agent beads are missing from the town/hq DB and how many polecats
+// are currently recovery-blocked (ga-d6v scope #2).
+func PolecatAgentBeadMissingPayload(missingAgentBeads []string, recoveryBlocked int) map[string]interface{} {
+	return map[string]interface{}{
+		"missing_agent_beads": missingAgentBeads,
+		"recovery_blocked":    recoveryBlocked,
 	}
 }

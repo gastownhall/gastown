@@ -32,7 +32,20 @@ func runMailSend(cmd *cobra.Command, args []string) error {
 
 	var to string
 
-	if mailSendSelf {
+	// --human targets the human overseer. Reject combinations that would
+	// silently drop the explicit recipient (hq-ntrc).
+	if mailHuman {
+		if mailSendSelf {
+			return fmt.Errorf("cannot use --human with --self")
+		}
+		if mailTo != "" {
+			return fmt.Errorf("cannot use --human with --to")
+		}
+		if len(args) > 0 {
+			return fmt.Errorf("cannot use --human with a positional address")
+		}
+		to = mail.HumanRecipientAddress
+	} else if mailSendSelf {
 		// Auto-detect identity from cwd
 		cwd, err := os.Getwd()
 		if err != nil {
@@ -62,7 +75,7 @@ func runMailSend(cmd *cobra.Command, args []string) error {
 	} else if len(args) > 0 {
 		to = args[0]
 	} else {
-		return fmt.Errorf("address required (use positional arg, --to, or --self)")
+		return fmt.Errorf("address required (use positional arg, --to, --self, or --human)")
 	}
 
 	// All mail uses town beads (two-level architecture)
@@ -169,7 +182,9 @@ func runMailSend(cmd *cobra.Command, args []string) error {
 		if err := router.Send(msg); err != nil {
 			return fmt.Errorf("sending message: %w", err)
 		}
-		_ = events.LogFeed(events.TypeMail, from, events.MailPayload(to, mailSubject))
+		// Recipient-routed where the raw address resolves to a session (single
+		// direct send — hq-35mv phase 2); anything else stays broadcast.
+		_ = logFeedToAddress(to, events.TypeMail, from, events.MailPayload(to, mailSubject))
 		fmt.Printf("%s Message sent to %s\n", style.Bold.Render("✓"), to)
 		fmt.Printf("  Subject: %s\n", mailSubject)
 		return nil
@@ -226,8 +241,15 @@ func runMailSend(cmd *cobra.Command, args []string) error {
 		}
 	}
 
-	// Log mail event to activity feed
-	_ = events.LogFeed(events.TypeMail, from, events.MailPayload(to, mailSubject))
+	// Log mail event to activity feed. Recipient-routed for single-recipient
+	// direct sends only (hq-35mv phase 2): fan-out / queue / channel mail has
+	// no single intended session and stays broadcast.
+	mailEventPayload := events.MailPayload(to, mailSubject)
+	if len(recipients) == 1 && recipients[0].Type == mail.RecipientAgent {
+		_ = logFeedToAddress(recipients[0].Address, events.TypeMail, from, mailEventPayload)
+	} else {
+		_ = events.LogFeed(events.TypeMail, from, mailEventPayload)
+	}
 
 	fmt.Printf("%s Message sent to %s\n", style.Bold.Render("✓"), to)
 	fmt.Printf("  Subject: %s\n", mailSubject)

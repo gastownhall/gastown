@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/steveyegge/gastown/internal/constants"
+	"github.com/steveyegge/gastown/internal/reaper"
 )
 
 func TestWispReaperInterval(t *testing.T) {
@@ -126,6 +127,122 @@ func TestDoltServerHostIgnoresStaleBeadsHost(t *testing.T) {
 	d := &Daemon{config: &Config{TownRoot: t.TempDir()}}
 	if got := d.doltServerHost(); got != "127.0.0.1" {
 		t.Fatalf("doltServerHost() = %q, want default localhost", got)
+	}
+}
+
+// TestScanGateCandidateHelpers guards the hq-bord dispatch gate's work
+// taxonomy: heavy work (reap/purge/mail) justifies a Dog session; mechanical
+// closes (molecule steps / stale issues) do not; open-wisp counts alone are
+// never work.
+func TestScanGateCandidateHelpers(t *testing.T) {
+	full := &reaper.ScanResult{
+		ReapCandidates:         2,
+		MoleculeStepCandidates: 3,
+		PurgeCandidates:        4,
+		MailCandidates:         5,
+		StaleCandidates:        6,
+		OpenWisps:              50,
+	}
+	if got := scanHeavyCandidates(full); got != 11 {
+		t.Errorf("scanHeavyCandidates(full) = %d, want 11 (reap 2 + purge 4 + mail 5)", got)
+	}
+	if got := scanMechCandidates(full); got != 9 {
+		t.Errorf("scanMechCandidates(full) = %d, want 9 (mol-step 3 + stale 6)", got)
+	}
+
+	// Open wisps alone are not work: they are inside their age windows, so a
+	// dispatched cycle would find nothing to do (hq-bord zero-candidate case).
+	openOnly := &reaper.ScanResult{OpenWisps: 120}
+	if got := scanHeavyCandidates(openOnly); got != 0 {
+		t.Errorf("scanHeavyCandidates(open-only) = %d, want 0", got)
+	}
+	if got := scanMechCandidates(openOnly); got != 0 {
+		t.Errorf("scanMechCandidates(open-only) = %d, want 0", got)
+	}
+
+	if got := scanHeavyCandidates(nil); got != 0 {
+		t.Errorf("scanHeavyCandidates(nil) = %d, want 0", got)
+	}
+	if got := scanMechCandidates(nil); got != 0 {
+		t.Errorf("scanMechCandidates(nil) = %d, want 0", got)
+	}
+}
+
+// TestReaperGateDecide covers the hq-bord gate verdicts: skip on zero
+// candidates, inline-only for mechanical work, Dog dispatch for heavy work,
+// and fail open on scan error.
+func TestReaperGateDecide(t *testing.T) {
+	zero := reaperGateScan{Databases: 4, OpenWisps: 10}
+	// Live-data shape (2026-12-14): mol-steps re-accumulate every cycle while
+	// reap/purge/mail/stale sit at 0. These must never burn a Dog session.
+	mechOnly := reaperGateScan{Databases: 4, MolStepCandidates: 16, StaleCandidates: 2, TotalCandidates: 18, OpenWisps: 53}
+	heavy := reaperGateScan{Databases: 4, HeavyCandidates: 3, MolStepCandidates: 16, TotalCandidates: 19, OpenWisps: 53}
+
+	if got := reaperGateDecide(zero, nil); got != gateSkipCycle {
+		t.Errorf("zero candidates with clean scan: got %v, want gateSkipCycle", got)
+	}
+	if got := reaperGateDecide(mechOnly, nil); got != gateInlineOnly {
+		t.Errorf("mechanical work only: got %v, want gateInlineOnly (no Dog session)", got)
+	}
+	if got := reaperGateDecide(heavy, nil); got != gateDispatchDog {
+		t.Errorf("heavy work present: got %v, want gateDispatchDog", got)
+	}
+	// Fail open: a transient scan error must never suppress cleanup, even if
+	// the partial gate result looks empty.
+	if got := reaperGateDecide(zero, fmt.Errorf("dolt down")); got != gateDispatchDog {
+		t.Errorf("scan error: got %v, want gateDispatchDog (fail open)", got)
+	}
+	if got := reaperGateDecide(mechOnly, fmt.Errorf("partial")); got != gateDispatchDog {
+		t.Errorf("scan error with mechanical work: got %v, want gateDispatchDog (fail open)", got)
+	}
+}
+
+// TestReapWispsGateRunsBeforePour guards the hq-bord gate placement: the
+// dispatch-gate scan must run before the molecule is poured, so a skipped
+// cycle leaves no formula wisp behind, and the inline-only verdict must be
+// routed to the inline path instead of Dog dispatch. Source-level guard in
+// the style of the reaper package's compile-time checks.
+func TestReapWispsGateRunsBeforePour(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("source-path guard uses forward slashes")
+	}
+	data, err := os.ReadFile("wisp_reaper.go")
+	if err != nil {
+		t.Fatalf("read wisp_reaper.go: %v", err)
+	}
+	source := string(data)
+	start := strings.Index(source, "func (d *Daemon) reapWisps()")
+	if start == -1 {
+		t.Fatal("could not find reapWisps() in source")
+	}
+	end := strings.Index(source[start:], "func (d *Daemon) dispatchReaperDog(")
+	if end == -1 {
+		t.Fatal("could not find dispatchReaperDog() after reapWisps()")
+	}
+	body := source[start : start+end]
+
+	gateIdx := strings.Index(body, "reaperGateScan(")
+	pourIdx := strings.Index(body, "pourDogMolecule(")
+	if gateIdx == -1 {
+		t.Fatal("reapWisps() no longer runs the dispatch-gate scan (hq-bord regression)")
+	}
+	if pourIdx == -1 || gateIdx > pourIdx {
+		t.Fatal("dispatch-gate scan must run before pourDogMolecule so skipped cycles leave no wisp")
+	}
+
+	// The mechanical-work-only verdict must run the inline cycle, not dispatch
+	// a Dog (hq-bord: mol-step-only cycles were burning Dog sessions).
+	inlineIdx := strings.Index(body, "decision == gateInlineOnly")
+	runInlineIdx := strings.Index(body, "d.reapWispsInline(")
+	dispatchIdx := strings.Index(body, "d.dispatchReaperDog(")
+	if inlineIdx == -1 || runInlineIdx == -1 {
+		t.Fatal("reapWisps() no longer routes gateInlineOnly to the inline path (hq-bord regression)")
+	}
+	if runInlineIdx < inlineIdx {
+		t.Fatal("inline-only branch must call reapWispsInline after evaluating the verdict")
+	}
+	if dispatchIdx != -1 && inlineIdx > dispatchIdx {
+		t.Fatal("gateInlineOnly branch must precede Dog dispatch so mechanical-only cycles never dispatch")
 	}
 }
 

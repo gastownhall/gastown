@@ -110,6 +110,7 @@ func runMailDirectory(cmd *cobra.Command, args []string) error {
 	// 5. Well-known addresses
 	wellKnown := []DirectoryEntry{
 		{Address: "mayor/", Type: "well-known"},
+		{Address: "overseer", Type: "well-known"},
 		{Address: "--human", Type: "well-known"},
 		{Address: "--self", Type: "well-known"},
 		{Address: "@town", Type: "special"},

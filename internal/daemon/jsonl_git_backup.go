@@ -102,23 +102,21 @@ func (d *Daemon) syncJsonlGitBackup() {
 		gitRepo = filepath.Join(homeDir, ".dolt-archive", "git")
 	}
 
-	// Verify git repo exists.
+	// Verify git repo exists, initializing it when missing. Previously a
+	// missing repo skipped the entire archive step (hq-djyx), so the
+	// JSONL/git backup never ran on hosts without a pre-created archive repo.
 	if _, err := os.Stat(filepath.Join(gitRepo, ".git")); os.IsNotExist(err) {
-		d.logger.Printf("jsonl_git_backup: git repo %s does not exist, skipping", gitRepo)
-		return
+		d.logger.Printf("jsonl_git_backup: git repo %s does not exist, initializing", gitRepo)
+		if err := initGitArchiveRepo(gitRepo); err != nil {
+			d.logger.Printf("jsonl_git_backup: cannot initialize git repo %s, skipping: %v", gitRepo, err)
+			return
+		}
 	}
 
 	// Determine whether to scrub (default true).
 	scrub := true
 	if config.Scrub != nil {
 		scrub = *config.Scrub
-	}
-
-	// Get database list.
-	databases := config.Databases
-	if len(databases) == 0 {
-		d.logger.Printf("jsonl_git_backup: no databases configured, skipping")
-		return
 	}
 
 	// Resolve Dolt data dir for auto-discovery of running server.
@@ -131,6 +129,19 @@ func (d *Daemon) syncJsonlGitBackup() {
 	if _, err := os.Stat(dataDir); os.IsNotExist(err) {
 		d.logger.Printf("jsonl_git_backup: data dir %s does not exist, skipping", dataDir)
 		return
+	}
+
+	// Get database list. When empty, auto-discover from the Dolt server /
+	// data dir (JsonlGitBackupConfig.Databases documents auto-discovery;
+	// previously an empty list skipped the archive step — hq-djyx).
+	databases := config.Databases
+	if len(databases) == 0 {
+		databases = d.discoverJsonlBackupDatabases(dataDir)
+		if len(databases) == 0 {
+			d.logger.Printf("jsonl_git_backup: no databases configured and none discovered, skipping")
+			return
+		}
+		d.logger.Printf("jsonl_git_backup: auto-discovered %d database(s): %s", len(databases), strings.Join(databases, ", "))
 	}
 
 	d.logger.Printf("jsonl_git_backup: exporting %d database(s) to %s (scrub=%v)", len(databases), gitRepo, scrub)
@@ -205,6 +216,154 @@ func (d *Daemon) syncJsonlGitBackup() {
 
 	d.logger.Printf("jsonl_git_backup: exported %d/%d database(s), push=%s", exported, len(databases), pushStatus)
 	mol.closeStep("report")
+}
+
+// initGitArchiveRepo creates the git archive repository at gitRepo (including
+// any missing parent directories). The JSONL backup path requires the repo to
+// exist; initializing it on demand means a fresh host still exercises the
+// archive step instead of skipping the whole backup (hq-djyx). The initial
+// branch is pinned to "main" for determinism with the archive formula.
+func initGitArchiveRepo(gitRepo string) error {
+	if err := os.MkdirAll(gitRepo, 0755); err != nil {
+		return fmt.Errorf("creating archive dir %s: %w", gitRepo, err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), gitCmdTimeout)
+	defer cancel()
+
+	cmd := exec.CommandContext(ctx, "git", "init", "--initial-branch=main", gitRepo)
+	cmd.Env = gitChildEnv()
+	util.SetDetachedProcessGroup(cmd)
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		if errMsg := strings.TrimSpace(stderr.String()); errMsg != "" {
+			return fmt.Errorf("git init %s: %s", gitRepo, errMsg)
+		}
+		return fmt.Errorf("git init %s: %w", gitRepo, err)
+	}
+	return nil
+}
+
+// jsonlSystemDBs are system databases excluded from JSONL archival.
+var jsonlSystemDBs = map[string]bool{
+	"information_schema": true,
+	"mysql":              true,
+	"performance_schema": true,
+	"dolt_cluster":       true,
+}
+
+// isJsonlBackupDBName reports whether a database name is eligible for JSONL
+// archival: a valid name that is neither a system database nor a known
+// test-pollution database.
+func isJsonlBackupDBName(name string) bool {
+	if jsonlSystemDBs[name] || !validDBName.MatchString(name) {
+		return false
+	}
+	for _, prefix := range []string{"testdb_", "beads_t", "beads_pt", "doctest_", "offlinebrew-"} {
+		if strings.HasPrefix(name, prefix) {
+			return false
+		}
+	}
+	return true
+}
+
+// discoverJsonlBackupDatabases returns the databases to archive when the
+// config lists none. It prefers the running Dolt server's SHOW DATABASES
+// (authoritative, per the JsonlGitBackupConfig.Databases contract), falling
+// back to listing the data directory for real Dolt databases. System and
+// test databases are excluded.
+func (d *Daemon) discoverJsonlBackupDatabases(dataDir string) []string {
+	if dbs := d.queryServerDatabases(dataDir); len(dbs) > 0 {
+		return dbs
+	}
+
+	entries, err := os.ReadDir(dataDir)
+	if err != nil {
+		d.logger.Printf("jsonl_git_backup: auto-discover: cannot read data dir %s: %v", dataDir, err)
+		return nil
+	}
+	var out []string
+	for _, entry := range entries {
+		name := entry.Name()
+		if !entry.IsDir() || strings.HasPrefix(name, ".") {
+			continue
+		}
+		// A real Dolt database has a .dolt directory.
+		if _, err := os.Stat(filepath.Join(dataDir, name, ".dolt")); err != nil {
+			continue
+		}
+		if isJsonlBackupDBName(name) {
+			out = append(out, name)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+// queryServerDatabases returns the non-system database names reported by the
+// running Dolt server, or nil when the server is not managed by this daemon
+// or the query fails (caller falls back to data-dir listing).
+func (d *Daemon) queryServerDatabases(dataDir string) []string {
+	if d.doltServer == nil || !d.doltServer.IsEnabled() {
+		return nil
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), jsonlExportTimeout)
+	defer cancel()
+
+	host := "127.0.0.1"
+	port := 3307
+	user := "root"
+	password := ""
+	if d.doltServer.config.Host != "" {
+		host = d.doltServer.config.Host
+	}
+	if d.doltServer.config.Port != 0 {
+		port = d.doltServer.config.Port
+	}
+	if d.doltServer.config.User != "" {
+		user = d.doltServer.config.User
+	}
+	password = d.doltServer.config.Password
+
+	cmd := exec.CommandContext(ctx, "dolt",
+		"--host", host,
+		"--port", strconv.Itoa(port),
+		"--no-tls",
+		"-u", user,
+		"-p", password,
+		"sql", "-r", "json", "-q", "SHOW DATABASES")
+	// Always set cmd.Dir to prevent stray .doltcfg/ creation (GH#2537).
+	cmd.Dir = dataDir
+	util.SetDetachedProcessGroup(cmd)
+
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		d.logger.Printf("jsonl_git_backup: auto-discover: server query failed: %v", err)
+		return nil
+	}
+
+	var result struct {
+		Rows []struct {
+			Database string `json:"Database"`
+		} `json:"rows"`
+	}
+	if err := json.Unmarshal(stdout.Bytes(), &result); err != nil {
+		d.logger.Printf("jsonl_git_backup: auto-discover: parsing server output: %v", err)
+		return nil
+	}
+
+	var out []string
+	for _, row := range result.Rows {
+		if isJsonlBackupDBName(row.Database) {
+			out = append(out, row.Database)
+		}
+	}
+	sort.Strings(out)
+	return out
 }
 
 // supplementalTables lists non-issues tables to include in JSONL backup.
@@ -547,17 +706,40 @@ func isTestPollution(record map[string]interface{}) bool {
 	return false
 }
 
+// splitJSONLLines splits a JSONL byte buffer into lines, mirroring
+// bufio.Scanner's ScanLines semantics (trailing newline — and any trailing
+// carriage return — stripped) WITHOUT a token-length cap.
+//
+// JSONL records can contain arbitrarily long lines: the ga-10d notes field
+// crossed 531KB on 2026-12-16 and grows monotonically. A bufio.Scanner at a
+// fixed token limit stops at such a line WITHOUT surfacing an error, silently
+// dropping the remainder of the buffer from the export or verification scan
+// (hq-eokm, sibling of hq-lpkd). Slicing on '\n' is cap-free and zero-copy
+// (sub-slices of the input buffer); callers skip empty tokens as before.
+func splitJSONLLines(data []byte) [][]byte {
+	var lines [][]byte
+	for len(data) > 0 {
+		i := bytes.IndexByte(data, '\n')
+		if i < 0 {
+			lines = append(lines, bytes.TrimSuffix(data, []byte("\r")))
+			break
+		}
+		lines = append(lines, bytes.TrimSuffix(data[:i], []byte("\r")))
+		data = data[i+1:]
+	}
+	return lines
+}
+
 // filterTestPollution removes test-data records from a JSONL byte buffer.
 // Returns the filtered buffer and the number of records removed.
+//
+// Line splitting is cap-free (splitJSONLLines): a JSONL record larger than
+// any scanner token limit must not silently truncate the rest of the file
+// out of the export (hq-eokm).
 func filterTestPollution(data []byte) ([]byte, int) {
-	scanner := bufio.NewScanner(bytes.NewReader(data))
-	// Increase buffer for large JSONL lines.
-	scanner.Buffer(make([]byte, 0, 256*1024), 1024*1024)
-
 	var out bytes.Buffer
 	removed := 0
-	for scanner.Scan() {
-		line := scanner.Bytes()
+	for _, line := range splitJSONLLines(data) {
 		if len(line) == 0 {
 			continue
 		}
@@ -580,6 +762,12 @@ func filterTestPollution(data []byte) ([]byte, int) {
 
 // previousCommitLineCount returns the line count of a file in the previous git
 // commit (HEAD). Returns 0, nil if the file doesn't exist in HEAD (first export).
+//
+// Counting is done directly on the captured git output (bytes.Count over '\n')
+// rather than a bufio.Scanner: JSONL records can contain arbitrarily long lines
+// (the ga-10d notes field exceeded 531KB), and a Scanner at the default 64KB
+// token limit silently stops at such a line, truncating the count and making
+// the spike detector false-halt the export (hq-lpkd).
 func previousCommitLineCount(gitRepo, relPath string) (int, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), gitCmdTimeout)
 	defer cancel()
@@ -596,9 +784,10 @@ func previousCommitLineCount(gitRepo, relPath string) (int, error) {
 		return 0, nil
 	}
 
-	lines := 0
-	scanner := bufio.NewScanner(&stdout)
-	for scanner.Scan() {
+	data := stdout.Bytes()
+	lines := bytes.Count(data, []byte("\n"))
+	if len(data) > 0 && data[len(data)-1] != '\n' {
+		// Final line without trailing newline still counts as one line.
 		lines++
 	}
 	return lines, nil
@@ -856,6 +1045,10 @@ func (d *Daemon) applyPollutionFilter(gitRepo string, databases []string) int {
 // verifyNoPollution re-scans all exported issues.jsonl files for any remaining
 // suspicious records that survived both the SQL scrub and the regex filter.
 // Returns the total number of suspicious records found across all databases.
+//
+// Line splitting is cap-free (splitJSONLLines): with the old 1MB-capped
+// scanner, a record larger than the cap stopped verification mid-file and
+// silently skipped the remainder (hq-eokm).
 func (d *Daemon) verifyNoPollution(gitRepo string, databases []string) int {
 	total := 0
 	for _, db := range databases {
@@ -864,10 +1057,7 @@ func (d *Daemon) verifyNoPollution(gitRepo string, databases []string) int {
 		if err != nil {
 			continue
 		}
-		scanner := bufio.NewScanner(bytes.NewReader(data))
-		scanner.Buffer(make([]byte, 0, 256*1024), 1024*1024)
-		for scanner.Scan() {
-			line := scanner.Bytes()
+		for _, line := range splitJSONLLines(data) {
 			if len(line) == 0 {
 				continue
 			}

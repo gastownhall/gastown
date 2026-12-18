@@ -37,10 +37,16 @@ type Heartbeat struct {
 	// LastAction describes what the Deacon did in this cycle.
 	LastAction string `json:"last_action,omitempty"`
 
-	// HealthyAgents is the count of healthy agents observed.
+	// HealthyAgents is the count of healthy agents in the town census:
+	// Gas Town tmux sessions whose agent process is alive (hq-quze).
+	// Populated by the heartbeat census in internal/cmd
+	// (agentHeartbeatCensus); historically hardcoded to 0, which made
+	// monitoring report "zero healthy agents" during normal operation.
 	HealthyAgents int `json:"healthy_agents"`
 
-	// UnhealthyAgents is the count of unhealthy agents observed.
+	// UnhealthyAgents is the count of unhealthy agents observed: Gas Town
+	// tmux sessions whose agent process is dead (zombie sessions). See
+	// HealthyAgents for the census semantics (hq-quze).
 	UnhealthyAgents int `json:"unhealthy_agents"`
 }
 

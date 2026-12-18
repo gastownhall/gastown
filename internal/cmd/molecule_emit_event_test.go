@@ -195,3 +195,87 @@ func TestEmitEventResult(t *testing.T) {
 		t.Errorf("type = %q, want %q", decoded.Type, result.Type)
 	}
 }
+
+// TestRunMoleculeEmitEventRecipient pins the hq-drek --recipient flag: the
+// emitted event file carries the addressed session, and the default stays a
+// wire-compatible broadcast (no recipient field).
+func TestRunMoleculeEmitEventRecipient(t *testing.T) {
+	root := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(root, "mayor"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "mayor", "town.json"), []byte(`{"name":"test"}`), 0644); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(root)
+
+	oldChannel := emitEventChannel
+	oldType := emitEventType
+	oldPayload := emitEventPayload
+	oldRecipient := emitEventRecipient
+	oldJSON := moleculeJSON
+	t.Cleanup(func() {
+		emitEventChannel = oldChannel
+		emitEventType = oldType
+		emitEventPayload = oldPayload
+		emitEventRecipient = oldRecipient
+		moleculeJSON = oldJSON
+	})
+
+	emitEventChannel = "refinery"
+	emitEventType = "PATROL_WAKE"
+	emitEventPayload = []string{"source=witness"}
+	moleculeJSON = false
+
+	// Addressed emit.
+	emitEventRecipient = "ga-refinery"
+	if err := runMoleculeEmitEvent(nil, nil); err != nil {
+		t.Fatalf("addressed emit failed: %v", err)
+	}
+	entries, err := os.ReadDir(filepath.Join(root, "events", "refinery"))
+	if err != nil {
+		t.Fatalf("reading event dir: %v", err)
+	}
+	if len(entries) != 1 {
+		t.Fatalf("expected 1 event file, got %d", len(entries))
+	}
+	data, err := os.ReadFile(filepath.Join(root, "events", "refinery", entries[0].Name()))
+	if err != nil {
+		t.Fatalf("reading event file: %v", err)
+	}
+	var event map[string]interface{}
+	if err := json.Unmarshal(data, &event); err != nil {
+		t.Fatalf("parsing event: %v", err)
+	}
+	if event["recipient"] != "ga-refinery" {
+		t.Errorf("recipient = %v, want ga-refinery", event["recipient"])
+	}
+
+	// Default (empty) emit stays broadcast.
+	emitEventRecipient = ""
+	if err := runMoleculeEmitEvent(nil, nil); err != nil {
+		t.Fatalf("broadcast emit failed: %v", err)
+	}
+	entries, err = os.ReadDir(filepath.Join(root, "events", "refinery"))
+	if err != nil {
+		t.Fatalf("reading event dir: %v", err)
+	}
+	if len(entries) != 2 {
+		t.Fatalf("expected 2 event files, got %d", len(entries))
+	}
+	// Filenames are nanosecond-timestamp ordered: entries[1] is the newest
+	// (broadcast) emit; entries[0] is the addressed one verified above.
+	data, err = os.ReadFile(filepath.Join(root, "events", "refinery", entries[1].Name()))
+	if err != nil {
+		t.Fatalf("reading event file: %v", err)
+	}
+	if strings.Contains(string(data), `"recipient"`) {
+		t.Errorf("default emit must stay broadcast (no recipient field): %s", data)
+	}
+
+	// Invalid recipient is rejected before writing.
+	emitEventRecipient = "bad\nrecipient"
+	if err := runMoleculeEmitEvent(nil, nil); err == nil {
+		t.Error("expected error for newline-bearing recipient, got nil")
+	}
+}

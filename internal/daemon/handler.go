@@ -393,6 +393,12 @@ func (d *Daemon) loadRigsConfig() (*config.RigsConfig, error) {
 
 // loadOperationalConfig loads operational thresholds from town settings.
 // Returns a valid (never nil) config — accessors return defaults for nil fields.
+// Nil-safe: a Daemon without config (or an empty TownRoot) yields the
+// compiled-in defaults rather than panicking, so watchdog paths that read
+// thresholds (hq-ek6i pane-activity sampler, grace periods) stay robust.
 func (d *Daemon) loadOperationalConfig() *config.OperationalConfig {
+	if d == nil || d.config == nil || d.config.TownRoot == "" {
+		return &config.OperationalConfig{}
+	}
 	return config.LoadOperationalConfig(d.config.TownRoot)
 }

@@ -31,6 +31,14 @@ type polecatCapacitySnapshot struct {
 	Free            int `json:"free"`
 	ActiveSessions  int `json:"active_sessions"`
 	capacityUsed    int
+
+	// MissingAgentBeads lists polecat agent IDs whose agent bead could not be
+	// found in the town/hq DB even after the ID-route fallback (ga-d6v scope #2,
+	// ga-zbi residual). Presence means the capacity census is degraded: those
+	// polecats are counted recovery-blocked on nil fields
+	// (cleanup_status=<missing>) and need operator repair or re-lease. The
+	// anomaly rows exist so this is never a silent phantom state.
+	MissingAgentBeads []string `json:"missing_agent_beads,omitempty"`
 }
 
 func (s polecatCapacitySnapshot) occupied() int {
@@ -91,11 +99,19 @@ func (e *polecatCapacityAdmissionError) Error() string {
 	if e == nil {
 		return "polecat admission denied"
 	}
+	// Degraded-census note (ga-d6v scope #2): missing agent beads mean some
+	// recovery_blocked counts come from unknown cleanup state, not verified
+	// workstate — surface it instead of letting operators chase ghosts.
+	degraded := ""
+	if len(e.Snapshot.MissingAgentBeads) > 0 {
+		degraded = fmt.Sprintf("; degraded census: agent bead missing from town DB for %s (counted recovery-blocked on unknown cleanup state)",
+			strings.Join(e.Snapshot.MissingAgentBeads, ", "))
+	}
 	if e.Snapshot.Max <= 0 {
-		return fmt.Sprintf("polecat admission denied: %s", e.Reason)
+		return fmt.Sprintf("polecat admission denied: %s%s", e.Reason, degraded)
 	}
 	return fmt.Sprintf(
-		"polecat admission denied: %s (max=%d occupied=%d working=%d recovery_blocked=%d reservations=%d reusable_idle=%d pending_mr=%d free=%d). Resolve recovery-needed polecats or raise scheduler.max_polecats; inspect with `gt scheduler status --json` or `gt polecat list --all --json`",
+		"polecat admission denied: %s (max=%d occupied=%d working=%d recovery_blocked=%d reservations=%d reusable_idle=%d pending_mr=%d free=%d). Resolve recovery-needed polecats or raise scheduler.max_polecats; inspect with `gt scheduler status --json` or `gt polecat list --all --json`%s",
 		e.Reason,
 		e.Snapshot.Max,
 		e.Snapshot.occupied(),
@@ -105,6 +121,7 @@ func (e *polecatCapacityAdmissionError) Error() string {
 		e.Snapshot.ReusableIdle,
 		e.Snapshot.PendingMR,
 		e.Snapshot.Free,
+		degraded,
 	)
 }
 
@@ -213,7 +230,10 @@ func polecatCapacitySnapshotForTownNoCleanup(townRoot string) (polecatCapacitySn
 		}
 
 		rigBeads := beads.New(rigPath)
-		agents, err := rigBeads.ListAgentBeads()
+		// Agent beads live in the town/hq DB (every lifecycle write routes via
+		// ForAgentBead). Reading them from the rig DB misses hq-only beads and
+		// phantom-blocks polecat capacity (recovery recurrence class, ga-63q).
+		agents, err := rigBeads.ForAgentBead().ListAgentBeads()
 		if err != nil {
 			return snapshot, fmt.Errorf("listing agent beads for %s capacity: %w", rigName, err)
 		}
@@ -225,6 +245,27 @@ func polecatCapacitySnapshotForTownNoCleanup(townRoot string) (polecatCapacitySn
 		for _, name := range polecatNames {
 			agentID := beads.PolecatBeadIDWithPrefix(prefix, rigName, name)
 			issue := agents[agentID]
+			if issue == nil {
+				// Fail-loud hardening (ga-d6v scope #2, ga-zbi residual): the
+				// agent bead is absent from the town/hq ListAgentBeads read.
+				// Retry via an ID-route lookup before declaring it missing —
+				// ForAgentBead re-roots at town and disables prefix routing,
+				// and this also rescues beads the label filter missed (e.g.
+				// legacy beads without the gt:agent label).
+				if fetched, showErr := rigBeads.ForAgentBead().Show(agentID); showErr == nil && fetched != nil && beads.IsAgentBead(fetched) {
+					issue = fetched
+				}
+			}
+			if issue == nil {
+				// Record the anomaly row. The polecat still feeds through
+				// DecideWorkstate on nil fields (conservative: recovery-blocked
+				// counts toward capacity so a broken lease is not silently
+				// replaced by a double-spawn), but the anomaly row + dispatch
+				// warning + feed event keep it from being a SILENT phantom
+				// state (cleanup_status=<missing> NEEDS_RECOVERY, hq-g8ni /
+				// ga-zbi class).
+				snapshot.MissingAgentBeads = append(snapshot.MissingAgentBeads, agentID)
+			}
 			fields := parsePolecatAgentFields(issue)
 			applyAgentFieldsToCapacitySnapshot(&snapshot, rigName, name, fields, activeWork[name], sessions)
 		}

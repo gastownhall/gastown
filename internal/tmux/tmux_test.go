@@ -106,6 +106,46 @@ func TestSessionLifecycle(t *testing.T) {
 	}
 }
 
+func TestListPaneIDs(t *testing.T) {
+	tm := newTestTmux(t)
+	sessionName := "gt-test-listpanes-" + t.Name()
+	_ = tm.KillSession(sessionName)
+
+	if err := tm.NewSession(sessionName, ""); err != nil {
+		t.Fatalf("NewSession: %v", err)
+	}
+	defer func() { _ = tm.KillSession(sessionName) }()
+
+	// Single-pane session: exactly one pane ID.
+	ids, err := tm.ListPaneIDs(sessionName)
+	if err != nil {
+		t.Fatalf("ListPaneIDs: %v", err)
+	}
+	if len(ids) != 1 {
+		t.Fatalf("ListPaneIDs = %v, want 1 pane", ids)
+	}
+	if !strings.HasPrefix(ids[0], "%") {
+		t.Errorf("ListPaneIDs = %v, want pane IDs like %%N", ids)
+	}
+
+	// A split window adds a pane; both IDs must be returned.
+	if _, err := tm.run("split-window", "-d", "-t", sessionName, "sleep", "5"); err != nil {
+		t.Fatalf("split-window: %v", err)
+	}
+	ids, err = tm.ListPaneIDs(sessionName)
+	if err != nil {
+		t.Fatalf("ListPaneIDs after split: %v", err)
+	}
+	if len(ids) != 2 {
+		t.Fatalf("ListPaneIDs after split = %v, want 2 panes", ids)
+	}
+
+	// Missing session: error, not an empty list.
+	if _, err := tm.ListPaneIDs(sessionName + "-nonexistent"); err == nil {
+		t.Error("ListPaneIDs on missing session: expected error")
+	}
+}
+
 func TestDuplicateSession(t *testing.T) {
 	tm := newTestTmux(t)
 	sessionName := "gt-test-dup-" + t.Name()

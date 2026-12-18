@@ -19,4 +19,15 @@ else
     /app/gastown/gt install /gt --git --force
 fi
 
+# Start the Gas Town daemon (hq-pexn). The entrypoint runs on EVERY container
+# start — including crash restarts, `docker restart`, and restart:always — but
+# the host boot driver (`gt up` via boot.sh) only runs on a full host boot, so
+# without this a restarted container runs headless until something starts the
+# daemon. Deliberately non-fatal: a daemon start failure must never abort the
+# entrypoint (host-side health monitoring auto-restarts the daemon within
+# minutes). `gt daemon start` is workspace-scoped, detaches the daemon, and
+# exits non-zero if one is already running — all safe here. The daemon ensures
+# its own Dolt SQL server is up (ensureDoltServerRunning).
+/app/gastown/gt daemon start || echo "WARN: gt daemon start failed at entrypoint — daemon backstop will retry"
+
 exec "$@"

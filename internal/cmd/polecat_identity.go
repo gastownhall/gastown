@@ -270,7 +270,10 @@ func runPolecatIdentityList(cmd *cobra.Command, args []string) error {
 
 	// Get all agent beads
 	bd := beads.New(r.Path)
-	agentBeads, err := bd.ListAgentBeads()
+	// Agent beads live in the town/hq DB (every lifecycle write routes via
+	// ForAgentBead). Reading them from the rig DB misses hq-only beads and
+	// empties the identity list (ga-9bw sibling of 03517efe).
+	agentBeads, err := bd.ForAgentBead().ListAgentBeads()
 	if err != nil {
 		return fmt.Errorf("listing agent beads: %w", err)
 	}

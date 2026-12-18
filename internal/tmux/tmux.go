@@ -2320,6 +2320,26 @@ func (t *Tmux) GetPaneID(session string) (string, error) {
 	return result, nil
 }
 
+// ListPaneIDs returns the pane IDs of every pane in a session, queried live
+// from the tmux server. Used to re-resolve pane targets at respawn time
+// (hq-eyrl): a cached pane ID (e.g. $TMUX_PANE) can go stale when the pane or
+// window is recreated while a process keeps running, and pane-scoped commands
+// (clear-history, set-option, respawn-pane) then fail with "can't find pane".
+// Errors when the session does not exist.
+func (t *Tmux) ListPaneIDs(session string) ([]string, error) {
+	out, err := t.run("list-panes", "-t", session, "-F", "#{pane_id}")
+	if err != nil {
+		return nil, err
+	}
+	var ids []string
+	for _, line := range strings.Split(strings.TrimSpace(out), "\n") {
+		if line = strings.TrimSpace(line); line != "" {
+			ids = append(ids, line)
+		}
+	}
+	return ids, nil
+}
+
 // GetPaneWorkDir returns the current working directory of a pane.
 // Targets pane 0 explicitly to avoid returning the active pane's
 // working directory in multi-pane sessions.

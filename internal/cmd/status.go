@@ -74,6 +74,9 @@ type TownStatus struct {
 	Agents   []AgentRuntime `json:"agents"`             // Global agents (Mayor, Deacon)
 	Rigs     []RigStatus    `json:"rigs"`
 	Summary  StatusSum      `json:"summary"`
+	// Warnings carries degraded-read notices so a failed read is never
+	// silently rendered as an empty result (ga-d6v no-silent-empty rule).
+	Warnings []string `json:"warnings,omitempty"`
 }
 
 // ServiceInfo represents a background service status.
@@ -680,12 +683,15 @@ func gatherStatus() (TownStatus, error) {
 		return TownStatus{}, fmt.Errorf("discovering rigs: %w", err)
 	}
 
-	// Pre-fetch agent beads across all rig-specific beads DBs. If another status
-	// process already holds the detail lock, skip this Dolt-heavy section and
-	// render runtime-only status instead of amplifying the query storm.
+	// Pre-fetch agent beads from the town/hq DB (the authoritative source —
+	// agent beads are town-placed by design, beads.ForAgentBead). If another
+	// status process already holds the detail lock, skip this Dolt-heavy
+	// section and render runtime-only status instead of amplifying the query
+	// storm.
 	allAgentBeads := make(map[string]*beads.Issue)
 	allHookBeads := make(map[string]*beads.Issue)
-	var beadsMu sync.Mutex // Protects allAgentBeads and allHookBeads
+	var agentReadWarnings []string // Degraded-read notices -> TownStatus.Warnings
+	var beadsMu sync.Mutex         // Protects allAgentBeads and allHookBeads
 
 	// Helper to safely merge beads into the shared maps
 	mergeAgentBeads := func(beadsMap map[string]*beads.Issue) {
@@ -706,13 +712,24 @@ func gatherStatus() (TownStatus, error) {
 	if !skipBeadsPrefetch {
 		var beadsWg sync.WaitGroup
 
-		// Fetch town-level agent beads (Mayor, Deacon) from town beads
+		// Agent beads (gt:agent) live in the town/hq DB BY DESIGN
+		// (beads.ForAgentBead), so the single town read below is the
+		// authoritative agent-bead source for every rig. The former
+		// per-rig <rig>/mayor/rig ListAgentBeads sweep is removed: it
+		// queried the rig DB only and came back empty for every rig
+		// (~98.5k empty queries measured via /tmp/bd-wrapper.log, ga-d6v
+		// item 1) — pure wasted load, and a silent-degradation hazard when
+		// the town read failed (its error was ignored). A failed town read
+		// is now surfaced via status.Warnings instead of rendering as
+		// silently-missing agents.
 		townBeadsPath := beads.GetTownBeadsPath(townRoot)
+		var townAgentBeadsErr error
 		beadsWg.Add(1)
 		go func() {
 			defer beadsWg.Done()
 			townBeadsClient := beads.New(townBeadsPath)
-			townAgentBeads, _ := townBeadsClient.ListAgentBeads()
+			townAgentBeads, listErr := townBeadsClient.ListAgentBeads()
+			townAgentBeadsErr = listErr
 			mergeAgentBeads(townAgentBeads)
 
 			// Fetch hook beads from town beads
@@ -735,43 +752,11 @@ func gatherStatus() (TownStatus, error) {
 			}
 		}()
 
-		// Fetch rig-level agent beads in parallel
-		for _, r := range rigs {
-			beadsWg.Add(1)
-			go func(r *rig.Rig) {
-				defer beadsWg.Done()
-				rigBeadsPath := filepath.Join(r.Path, "mayor", "rig")
-				rigBeads := beads.New(rigBeadsPath)
-				rigAgentBeads, _ := rigBeads.ListAgentBeads()
-				if rigAgentBeads == nil {
-					return
-				}
-				mergeAgentBeads(rigAgentBeads)
-
-				var hookIDs []string
-				for _, issue := range rigAgentBeads {
-					// Use the HookBead field from the database column; fall back for legacy beads.
-					hookID := issue.HookBead
-					if hookID == "" {
-						fields := beads.ParseAgentFields(issue.Description)
-						if fields != nil {
-							hookID = fields.HookBead
-						}
-					}
-					if hookID != "" {
-						hookIDs = append(hookIDs, hookID)
-					}
-				}
-
-				if len(hookIDs) == 0 {
-					return
-				}
-				hookBeads, _ := rigBeads.ShowMultiple(hookIDs)
-				mergeHookBeads(hookBeads)
-			}(r)
-		}
-
 		beadsWg.Wait()
+		if townAgentBeadsErr != nil {
+			agentReadWarnings = append(agentReadWarnings,
+				fmt.Sprintf("town agent-bead read failed (%v) — agent roster may be incomplete", townAgentBeadsErr))
+		}
 	}
 
 	// Create mail router for inbox lookups
@@ -802,6 +787,7 @@ func gatherStatus() (TownStatus, error) {
 		Overseer: overseerInfo,
 		DND:      detectCurrentDNDStatus(townRoot),
 		Rigs:     make([]RigStatus, len(rigs)),
+		Warnings: agentReadWarnings,
 	}
 
 	// Daemon status
@@ -995,6 +981,15 @@ func outputStatusText(w io.Writer, status TownStatus) error {
 
 	// E-stop banner (if active)
 	addEstopToStatus(status.Location)
+
+	// Degraded-read warnings (ga-d6v: a failed read must not render as a
+	// silently-empty section).
+	for _, warning := range status.Warnings {
+		fmt.Fprintf(w, "%s %s\n", style.Warning.Render("⚠"), warning)
+	}
+	if len(status.Warnings) > 0 {
+		fmt.Fprintln(w)
+	}
 
 	// Overseer info
 	if status.Overseer != nil {

@@ -220,6 +220,161 @@ func TestFilterTestPollution_EmptyInput(t *testing.T) {
 	}
 }
 
+func TestSplitJSONLLines(t *testing.T) {
+	tests := []struct {
+		name  string
+		input string
+		want  []string
+	}{
+		{"empty", "", nil},
+		{"single line no trailing newline", `{"a":1}`, []string{`{"a":1}`}},
+		{"trailing newline", "{\"a\":1}\n", []string{"{\"a\":1}"}},
+		{"blank line is an empty token", "{\"a\":1}\n\n{\"b\":2}\n", []string{"{\"a\":1}", "", "{\"b\":2}"}},
+		{"only newline", "\n", []string{""}},
+		{"crlf stripped like ScanLines", "{\"a\":1}\r\n", []string{"{\"a\":1}"}},
+		{"large line survives verbatim", strings.Repeat("x", 2*1024*1024), []string{strings.Repeat("x", 2 * 1024 * 1024)}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := splitJSONLLines([]byte(tt.input))
+			gotStrs := make([]string, len(got))
+			for i, g := range got {
+				gotStrs[i] = string(g)
+			}
+			if len(gotStrs) != len(tt.want) {
+				t.Fatalf("splitJSONLLines(%q...) = %d lines, want %d", tt.input[:min(len(tt.input), 32)], len(gotStrs), len(tt.want))
+			}
+			for i := range tt.want {
+				if gotStrs[i] != tt.want[i] {
+					t.Errorf("line %d: got %q (len %d), want %q (len %d)", i, gotStrs[i][:min(len(gotStrs[i]), 32)], len(gotStrs[i]), tt.want[i][:min(len(tt.want[i]), 32)], len(tt.want[i]))
+				}
+			}
+		})
+	}
+}
+
+// TestFilterTestPollution_LargeLineNoRecordLoss pins the hq-eokm regression:
+// filterTestPollution used a bufio.Scanner with a 1MB token cap and no
+// scanner.Err() check, so any JSONL line crossing 1MB killed the scan mid-file
+// and SILENTLY dropped the remainder of the export. The ga-10d record (notes
+// field 531KB and growing monotonically) is the trigger; any future record
+// crossing 1MB would fire the same loss.
+func TestFilterTestPollution_LargeLineNoRecordLoss(t *testing.T) {
+	// >1MB line — well past the old scanner cap.
+	bigRec, err := json.Marshal(map[string]interface{}{
+		"id":    "ga-10d",
+		"title": "GTM act-of-record",
+		"notes": strings.Repeat("x", 1200*1024),
+	})
+	if err != nil {
+		t.Fatalf("marshaling large fixture: %v", err)
+	}
+	if len(bigRec) <= 1024*1024 {
+		t.Fatalf("fixture must exceed the old 1MB scanner cap: %d bytes", len(bigRec))
+	}
+
+	goodBefore, _ := json.Marshal(map[string]interface{}{"id": "gt-aaa1", "title": "Before"})
+	polluted, _ := json.Marshal(map[string]interface{}{"id": "bd-1", "title": "test thing"})
+	goodAfter, _ := json.Marshal(map[string]interface{}{"id": "gt-zzz9", "title": "After"})
+
+	var input []byte
+	for _, rec := range [][]byte{goodBefore, bigRec, polluted, goodAfter} {
+		input = append(input, rec...)
+		input = append(input, '\n')
+	}
+
+	filtered, removed := filterTestPollution(input)
+
+	if removed != 1 {
+		t.Errorf("expected exactly 1 pollution record removed, got %d", removed)
+	}
+	lines := splitNonEmpty(string(filtered))
+	if len(lines) != 3 {
+		t.Fatalf("expected 3 surviving records, got %d (records after the >1MB line silently dropped?)", len(lines))
+	}
+	if lines[0] != string(goodBefore) {
+		t.Errorf("record before the large line not preserved byte-identical:\n got %q\nwant %q", lines[0], string(goodBefore))
+	}
+	if lines[1] != string(bigRec) {
+		t.Errorf("the >1MB record itself not preserved byte-identical (len got %d, want %d)", len(lines[1]), len(bigRec))
+	}
+	if lines[2] != string(goodAfter) {
+		t.Errorf("record AFTER the >1MB line not preserved byte-identical (silent drop regression):\n got %q\nwant %q", lines[2], string(goodAfter))
+	}
+}
+
+// TestFilterTestPollution_Ga10DScaleByteIdentical covers the hq-eokm acceptance
+// criterion: a ga-10d-scale record (>=531,928 bytes — the real
+// game/issues.jsonl line 13 shape) survives filtering byte-identical.
+func TestFilterTestPollution_Ga10DScaleByteIdentical(t *testing.T) {
+	big := ga10DScaleRecord(t)
+	good, _ := json.Marshal(map[string]interface{}{"id": "gt-abc1", "title": "Fix bug"})
+	polluted, _ := json.Marshal(map[string]interface{}{"id": "bd-99", "title": "test thing"})
+
+	var input []byte
+	for _, rec := range [][]byte{good, polluted, big, good} {
+		input = append(input, rec...)
+		input = append(input, '\n')
+	}
+
+	filtered, removed := filterTestPollution(input)
+	if removed != 1 {
+		t.Errorf("expected exactly 1 pollution record removed, got %d", removed)
+	}
+	lines := splitNonEmpty(string(filtered))
+	if len(lines) != 3 {
+		t.Fatalf("expected 3 surviving records, got %d", len(lines))
+	}
+	if lines[1] != string(big) {
+		t.Errorf("ga-10d-scale record not preserved byte-identical (len got %d, want %d)", len(lines[1]), len(big))
+	}
+	if lines[0] != string(good) || lines[2] != string(good) {
+		t.Errorf("surrounding records not preserved byte-identical")
+	}
+}
+
+// TestVerifyNoPollution_LargeLineFullScan pins the hq-eokm regression for
+// verifyNoPollution: the old 1MB-capped scanner stopped at a >1MB line and
+// silently skipped verification of the remainder — pollution records after the
+// large line went undetected (and unlogged).
+func TestVerifyNoPollution_LargeLineFullScan(t *testing.T) {
+	gitRepo := t.TempDir()
+	dbDir := filepath.Join(gitRepo, "testdb")
+	if err := os.MkdirAll(dbDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	bigRec, err := json.Marshal(map[string]interface{}{
+		"id":    "ga-10d",
+		"title": "GTM act-of-record",
+		"notes": strings.Repeat("x", 1200*1024),
+	})
+	if err != nil {
+		t.Fatalf("marshaling large fixture: %v", err)
+	}
+	if len(bigRec) <= 1024*1024 {
+		t.Fatalf("fixture must exceed the old 1MB scanner cap: %d bytes", len(bigRec))
+	}
+	polluted1, _ := json.Marshal(map[string]interface{}{"id": "bd-1", "title": "test thing"})
+	polluted2, _ := json.Marshal(map[string]interface{}{"id": "gt-xyz3", "title": "Test Issue 42"})
+	clean, _ := json.Marshal(map[string]interface{}{"id": "gt-abc1", "title": "Fix bug"})
+
+	var content []byte
+	for _, rec := range [][]byte{bigRec, clean, polluted1, polluted2} {
+		content = append(content, rec...)
+		content = append(content, '\n')
+	}
+	if err := os.WriteFile(filepath.Join(dbDir, "issues.jsonl"), content, 0644); err != nil {
+		t.Fatalf("writing fixture: %v", err)
+	}
+
+	d := &Daemon{logger: log.New(io.Discard, "", 0)}
+	total := d.verifyNoPollution(gitRepo, []string{"testdb"})
+	if total != 2 {
+		t.Errorf("expected BOTH pollution records after the >1MB line to be detected, got %d (silent skip regression)", total)
+	}
+}
+
 func TestSpikeThreshold(t *testing.T) {
 	// nil config → default
 	if got := spikeThreshold(nil); got != defaultSpikeThreshold {
@@ -470,6 +625,129 @@ func TestVerifyExportCounts_SpikeBaselineUnstable(t *testing.T) {
 	}
 }
 
+// ga10DScaleRecord builds a single JSONL line of at least 531,928 bytes — the
+// size of the real game/issues.jsonl line 13 (the ga-10d record whose unbounded
+// notes field truncated the spike detector's HEAD count, hq-lpkd).
+func ga10DScaleRecord(t *testing.T) []byte {
+	t.Helper()
+	rec, err := json.Marshal(map[string]interface{}{
+		"id":    "ga-10d",
+		"title": "GTM act-of-record",
+		"notes": strings.Repeat("x", 531928),
+	})
+	if err != nil {
+		t.Fatalf("marshaling ga-10d fixture: %v", err)
+	}
+	if len(rec) < 531928 {
+		t.Fatalf("ga-10d fixture line too small: %d bytes", len(rec))
+	}
+	return rec
+}
+
+// writeLargeLineIssuesFile writes n lines where line idxBig is a ga-10d-scale
+// (>531KB) record, mirroring the real game/issues.jsonl shape.
+func writeLargeLineIssuesFile(t *testing.T, dir string, n, idxBig int) {
+	t.Helper()
+	var content []byte
+	big := ga10DScaleRecord(t)
+	for i := 0; i < n; i++ {
+		if i == idxBig {
+			content = append(content, big...)
+		} else {
+			content = append(content, []byte(`{"id":"rec-`+itoa(i)+`","title":"Record `+itoa(i)+`"}`)...)
+		}
+		content = append(content, '\n')
+	}
+	if err := os.WriteFile(filepath.Join(dir, "issues.jsonl"), content, 0644); err != nil {
+		t.Fatalf("writing fixture: %v", err)
+	}
+}
+
+func TestPreviousCommitLineCount_LargeLines(t *testing.T) {
+	gitRepo := t.TempDir()
+	initGitRepo(t, gitRepo)
+
+	dbDir := filepath.Join(gitRepo, "testdb")
+	if err := os.MkdirAll(dbDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	// 160 lines with a >64KB record at line 13 — the exact shape that made the
+	// old bufio.Scanner (default 64KB token limit, Err unchecked) return 12
+	// instead of 160 and false-halt the export (hq-lpkd).
+	writeLargeLineIssuesFile(t, dbDir, 160, 12)
+	commitAll(t, gitRepo, "baseline with large record")
+
+	got, err := previousCommitLineCount(gitRepo, "testdb/issues.jsonl")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if got != 160 {
+		t.Errorf("expected exact count 160 with >64KB line, got %d (truncation regression)", got)
+	}
+}
+
+func TestPreviousCommitLineCount_EdgeCases(t *testing.T) {
+	gitRepo := t.TempDir()
+	initGitRepo(t, gitRepo)
+
+	dbDir := filepath.Join(gitRepo, "testdb")
+	if err := os.MkdirAll(dbDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	// Final line without trailing newline still counts as one line.
+	if err := os.WriteFile(filepath.Join(dbDir, "issues.jsonl"), []byte("{\"id\":\"a\"}\n{\"id\":\"b\"}"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	commitAll(t, gitRepo, "no trailing newline")
+	got, err := previousCommitLineCount(gitRepo, "testdb/issues.jsonl")
+	if err != nil || got != 2 {
+		t.Errorf("trailing partial line: expected 2, got %d (err %v)", got, err)
+	}
+
+	// Empty file → 0 lines (caller treats as first export).
+	if err := os.WriteFile(filepath.Join(dbDir, "issues.jsonl"), []byte(""), 0644); err != nil {
+		t.Fatal(err)
+	}
+	commitAll(t, gitRepo, "empty file")
+	got, err = previousCommitLineCount(gitRepo, "testdb/issues.jsonl")
+	if err != nil || got != 0 {
+		t.Errorf("empty file: expected 0, got %d (err %v)", got, err)
+	}
+
+	// File missing from HEAD → 0, nil (first export, no baseline).
+	got, err = previousCommitLineCount(gitRepo, "testdb/missing.jsonl")
+	if err != nil || got != 0 {
+		t.Errorf("missing file: expected 0, got %d (err %v)", got, err)
+	}
+}
+
+// TestVerifyExportCounts_NoFalseSpikeLargeLines pins the hq-lpkd regression:
+// a legitimate HEAD containing >64KB lines must not trigger the spike detector.
+// Before the fix, previousCommitLineCount truncated the HEAD count (12 instead
+// of 160), producing a bogus 1233% jump that halted the export and mailed a
+// HIGH escalation every ~30min.
+func TestVerifyExportCounts_NoFalseSpikeLargeLines(t *testing.T) {
+	gitRepo := t.TempDir()
+	initGitRepo(t, gitRepo)
+
+	dbDir := filepath.Join(gitRepo, "testdb")
+	if err := os.MkdirAll(dbDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	writeLargeLineIssuesFile(t, dbDir, 160, 12)
+	commitAll(t, gitRepo, "baseline with large record")
+
+	d := &Daemon{logger: log.New(io.Discard, "", 0)}
+
+	// Current export matches HEAD exactly (160 lines) — zero change.
+	counts := map[string]int{"testdb": 160}
+	spikes := d.verifyExportCounts(gitRepo, []string{"testdb"}, counts, 0.20)
+	if len(spikes) != 0 {
+		t.Errorf("expected no spike for unchanged 160-line count with >64KB line, got %v (HEAD count truncated?)", spikes)
+	}
+}
+
 func TestSpikeBaselineSaveLoadRemove(t *testing.T) {
 	dir := t.TempDir()
 
@@ -547,6 +825,106 @@ func TestParseLineCount(t *testing.T) {
 		if got != tt.expected {
 			t.Errorf("parseLineCount(%q) = %d, want %d", tt.input, got, tt.expected)
 		}
+	}
+}
+
+func TestInitGitArchiveRepo(t *testing.T) {
+	// Nested missing parents must be created; the repo must be a usable git
+	// repository pinned to the main branch (hq-djyx archive-path init).
+	gitRepo := filepath.Join(t.TempDir(), "archive", "git")
+
+	if err := initGitArchiveRepo(gitRepo); err != nil {
+		t.Fatalf("initGitArchiveRepo: %v", err)
+	}
+
+	if _, err := os.Stat(filepath.Join(gitRepo, ".git")); err != nil {
+		t.Fatalf(".git not created in %s: %v", gitRepo, err)
+	}
+
+	// Unborn HEAD resolves to the initial branch via symbolic-ref.
+	out, err := exec.Command("git", "-C", gitRepo, "symbolic-ref", "--short", "HEAD").Output()
+	if err != nil {
+		t.Fatalf("symbolic-ref in initialized repo: %v", err)
+	}
+	if branch := strings.TrimSpace(string(out)); branch != "main" {
+		t.Errorf("initial branch = %q, want main", branch)
+	}
+}
+
+func TestIsJsonlBackupDBName(t *testing.T) {
+	tests := []struct {
+		name string
+		want bool
+	}{
+		{"hq", true},
+		{"game", true},
+		{"beads", true},
+		{"gastown", true},
+		{"information_schema", false},
+		{"mysql", false},
+		{"performance_schema", false},
+		{"dolt_cluster", false},
+		{"testdb_foo", false},
+		{"beads_t123", false},
+		{"beads_pt456", false},
+		{"doctest_foo", false},
+		{"offlinebrew-abc", false},
+		{"bad name", false},
+		{"bad;name", false},
+		{"", false},
+	}
+	for _, tt := range tests {
+		if got := isJsonlBackupDBName(tt.name); got != tt.want {
+			t.Errorf("isJsonlBackupDBName(%q) = %v, want %v", tt.name, got, tt.want)
+		}
+	}
+}
+
+func TestDiscoverJsonlBackupDatabases_DataDirFallback(t *testing.T) {
+	// No dolt server manager configured → fallback to data-dir listing.
+	d := &Daemon{logger: log.New(io.Discard, "", 0)}
+	dataDir := t.TempDir()
+
+	// Real databases (have .dolt).
+	for _, db := range []string{"game", "hq", "beads"} {
+		if err := os.MkdirAll(filepath.Join(dataDir, db, ".dolt"), 0755); err != nil {
+			t.Fatalf("mkdir %s: %v", db, err)
+		}
+	}
+	// Test-pollution database (must be excluded).
+	if err := os.MkdirAll(filepath.Join(dataDir, "testdb_leak", ".dolt"), 0755); err != nil {
+		t.Fatalf("mkdir testdb_leak: %v", err)
+	}
+	// Directory without .dolt (not a real database — must be excluded).
+	if err := os.MkdirAll(filepath.Join(dataDir, "notadb"), 0755); err != nil {
+		t.Fatalf("mkdir notadb: %v", err)
+	}
+	// Hidden directory (must be excluded).
+	if err := os.MkdirAll(filepath.Join(dataDir, ".hidden", ".dolt"), 0755); err != nil {
+		t.Fatalf("mkdir .hidden: %v", err)
+	}
+	// Stray file (must be excluded).
+	if err := os.WriteFile(filepath.Join(dataDir, "config.yaml"), []byte("x"), 0644); err != nil {
+		t.Fatalf("write config.yaml: %v", err)
+	}
+
+	got := d.discoverJsonlBackupDatabases(dataDir)
+	want := []string{"beads", "game", "hq"}
+	if len(got) != len(want) {
+		t.Fatalf("discoverJsonlBackupDatabases = %v, want %v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Errorf("discoverJsonlBackupDatabases[%d] = %q, want %q", i, got[i], want[i])
+		}
+	}
+}
+
+func TestDiscoverJsonlBackupDatabases_MissingDataDir(t *testing.T) {
+	d := &Daemon{logger: log.New(io.Discard, "", 0)}
+	got := d.discoverJsonlBackupDatabases(filepath.Join(t.TempDir(), "nonexistent"))
+	if len(got) != 0 {
+		t.Errorf("discoverJsonlBackupDatabases on missing data dir = %v, want empty", got)
 	}
 }
 

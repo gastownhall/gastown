@@ -26,6 +26,7 @@ func TestParallelReadySteps(t *testing.T) {
 
 	// Test that after check-refinery, the next sequential step is ready
 	completed := map[string]bool{
+		"pane-owner-check": true, // hq-wwh5: cycle gate runs before inbox-check
 		"inbox-check":      true,
 		"process-cleanups": true,
 		"check-refinery":   true,

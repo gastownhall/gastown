@@ -532,11 +532,13 @@ func runNudge(cmd *cobra.Command, args []string) (retErr error) {
 
 		fmt.Printf("%s Nudged deacon (%s)\n", style.Bold.Render("✓"), nudgeModeFlag)
 
-		// Log nudge event
+		// Log nudge event (recipient-routed: addressed to the pane-bound
+		// target session so recipient-aware await-signal waiters don't all
+		// wake on a poke meant for one session).
 		if townRoot, err := workspace.FindFromCwd(); err == nil && townRoot != "" {
 			_ = LogNudge(townRoot, constants.RoleDeacon, message)
 		}
-		_ = events.LogFeed(events.TypeNudge, sender, events.NudgePayload("", constants.RoleDeacon, message))
+		_ = events.LogFeedTo(deaconSession, events.TypeNudge, sender, events.NudgePayload("", constants.RoleDeacon, message))
 		return nil
 	}
 	if dogName, ok := mail.DogAddressName(target); ok {
@@ -559,7 +561,8 @@ func runNudge(cmd *cobra.Command, args []string) (retErr error) {
 		if townRoot, err := workspace.FindFromCwd(); err == nil && townRoot != "" {
 			_ = LogNudge(townRoot, target, message)
 		}
-		_ = events.LogFeed(events.TypeNudge, sender, events.NudgePayload("", target, message))
+		// Recipient-routed: addressed to the dog's pane-bound session.
+		_ = events.LogFeedTo(sessionName, events.TypeNudge, sender, events.NudgePayload("", target, message))
 		return nil
 	}
 	if strings.HasPrefix(target, constants.RoleMayor+"/") || strings.HasPrefix(target, constants.RoleDeacon+"/") {
@@ -627,11 +630,12 @@ func runNudge(cmd *cobra.Command, args []string) (retErr error) {
 
 		fmt.Printf("%s Nudged %s/%s (%s)\n", style.Bold.Render("✓"), rigName, polecatName, nudgeModeFlag)
 
-		// Log nudge event
+		// Log nudge event (recipient-routed: addressed to the resolved
+		// pane-bound session).
 		if townRoot, err := workspace.FindFromCwd(); err == nil && townRoot != "" {
 			_ = LogNudge(townRoot, target, message)
 		}
-		_ = events.LogFeed(events.TypeNudge, sender, events.NudgePayload(rigName, target, message))
+		_ = events.LogFeedTo(sessionName, events.TypeNudge, sender, events.NudgePayload(rigName, target, message))
 	} else {
 		// Raw session name (legacy)
 		// Check for ACP session - ACP agents don't have tmux sessions but can receive nudges via queue
@@ -653,11 +657,12 @@ func runNudge(cmd *cobra.Command, args []string) (retErr error) {
 
 		fmt.Printf("✓ Nudged %s (%s)\n", target, nudgeModeFlag)
 
-		// Log nudge event
+		// Log nudge event (recipient-routed: the raw target IS the session
+		// name — tmux or ACP — so address the event to it directly).
 		if townRoot, err := workspace.FindFromCwd(); err == nil && townRoot != "" {
 			_ = LogNudge(townRoot, target, message)
 		}
-		_ = events.LogFeed(events.TypeNudge, sender, events.NudgePayload("", target, message))
+		_ = events.LogFeedTo(target, events.TypeNudge, sender, events.NudgePayload("", target, message))
 	}
 
 	return nil

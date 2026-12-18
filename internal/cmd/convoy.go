@@ -15,7 +15,6 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
@@ -2726,8 +2725,9 @@ type workerInfo struct {
 // getWorkersForIssues finds workers currently assigned to the given issues.
 // Returns a map from issue ID to worker info.
 //
-// Optimized to batch queries per rig (O(R) instead of O(N×R)) and
-// parallelize across rigs.
+// Reads agent beads from the town/hq DB only (they are town-placed by design,
+// beads.ForAgentBead); the former per-rig sweep was structurally empty
+// (ga-d6v item 2). A single batched query serves all issues.
 func getWorkersForIssues(issueIDs []string) map[string]*workerInfo {
 	result := make(map[string]*workerInfo)
 	if len(issueIDs) == 0 {
@@ -2746,94 +2746,67 @@ func getWorkersForIssues(issueIDs []string) map[string]*workerInfo {
 		targetIDs[id] = true
 	}
 
-	// Discover rigs with beads directories
-	rigDirs, _ := filepath.Glob(filepath.Join(townRoot, "*", "polecats"))
-	var beadsDirs []string
-	for _, polecatsDir := range rigDirs {
-		rigDir := filepath.Dir(polecatsDir)
-		beadsDir := filepath.Join(rigDir, "mayor", "rig", ".beads")
-		if info, err := os.Stat(beadsDir); err == nil && info.IsDir() {
-			beadsDirs = append(beadsDirs, filepath.Join(rigDir, "mayor", "rig"))
-		}
-	}
-
-	if len(beadsDirs) == 0 {
+	// Agent beads (gt:agent) live in the town/hq DB BY DESIGN
+	// (beads.ForAgentBead). The former rig-only sweep globbed <town>/*/polecats
+	// and queried ONLY the <rig>/mayor/rig beads dirs — never town/hq — so
+	// every query came back empty (~70.6k queries measured via
+	// /tmp/bd-wrapper.log, ga-d6v item 2) and the convoy per-issue worker view
+	// was dead (always zero workers). The town DB is the single authoritative
+	// source: one read replaces the rig sweep.
+	townBeadsDir := beads.GetTownBeadsPath(townRoot)
+	if info, err := os.Stat(townBeadsDir); err != nil || !info.IsDir() {
 		return result
 	}
 
-	// Query all rigs in parallel using bd list
-	type rigResult struct {
-		agents []struct {
-			ID           string `json:"id"`
-			HookBead     string `json:"hook_bead"`
-			LastActivity string `json:"last_activity"`
+	type agentEntry struct {
+		ID           string `json:"id"`
+		HookBead     string `json:"hook_bead"`
+		LastActivity string `json:"last_activity"`
+	}
+
+	out, err := BdCmd("list", "--label=gt:agent", "--status=open", "--json", "--limit=0", "--flat").
+		Dir(townRoot).
+		StripBeadsDir().
+		Stderr(io.Discard).
+		Output()
+	if err != nil {
+		return result
+	}
+
+	var agents []agentEntry
+	if err := json.Unmarshal(out, &agents); err != nil {
+		return result
+	}
+
+	// Filter by target issue IDs
+	for _, agent := range agents {
+		// Only include agents working on issues we care about
+		if !targetIDs[agent.HookBead] {
+			continue
 		}
-	}
 
-	resultChan := make(chan rigResult, len(beadsDirs))
-	var wg sync.WaitGroup
+		// Skip if we already found a worker for this issue
+		if _, ok := result[agent.HookBead]; ok {
+			continue
+		}
 
-	for _, dir := range beadsDirs {
-		wg.Add(1)
-		go func(workDir string) {
-			defer wg.Done()
+		// Parse agent ID to get worker identity
+		workerID := parseWorkerFromAgentBead(agent.ID)
+		if workerID == "" {
+			continue
+		}
 
-			out, err := BdCmd("list", "--label=gt:agent", "--status=open", "--json", "--limit=0", "--flat").
-				Dir(workDir).
-				StripBeadsDir().
-				Stderr(io.Discard).
-				Output()
-			if err != nil {
-				resultChan <- rigResult{}
-				return
+		// Calculate age from last_activity
+		age := ""
+		if agent.LastActivity != "" {
+			if t, err := time.Parse(time.RFC3339, agent.LastActivity); err == nil {
+				age = formatWorkerAge(time.Since(t))
 			}
+		}
 
-			var rr rigResult
-			if err := json.Unmarshal(out, &rr.agents); err != nil {
-				resultChan <- rigResult{}
-				return
-			}
-			resultChan <- rr
-		}(dir)
-	}
-
-	// Wait for all queries to complete
-	go func() {
-		wg.Wait()
-		close(resultChan)
-	}()
-
-	// Collect results from all rigs, filtering by target issue IDs
-	for rr := range resultChan {
-		for _, agent := range rr.agents {
-			// Only include agents working on issues we care about
-			if !targetIDs[agent.HookBead] {
-				continue
-			}
-
-			// Skip if we already found a worker for this issue
-			if _, ok := result[agent.HookBead]; ok {
-				continue
-			}
-
-			// Parse agent ID to get worker identity
-			workerID := parseWorkerFromAgentBead(agent.ID)
-			if workerID == "" {
-				continue
-			}
-
-			// Calculate age from last_activity
-			age := ""
-			if agent.LastActivity != "" {
-				if t, err := time.Parse(time.RFC3339, agent.LastActivity); err == nil {
-					age = formatWorkerAge(time.Since(t))
-				}
-			}
-
-			result[agent.HookBead] = &workerInfo{
-				Worker: workerID,
-				Age:    age,
-			}
+		result[agent.HookBead] = &workerInfo{
+			Worker: workerID,
+			Age:    age,
 		}
 	}
 

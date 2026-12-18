@@ -136,6 +136,11 @@ When an agent crashes repeatedly, the daemon enters crash loop mode and
 stops restarting it. Use this command to reset the crash loop counter so
 the daemon will resume restarting the agent.
 
+Since hq-2tkg the daemon also auto-clears an expired backoff on its own:
+once backoff_until passes, the crash-loop flag is cleared when the agent is
+observed healthy, or once it ages past the configured crash_loop_ttl
+(default 30m). This command remains useful for an immediate manual reset.
+
 The agent name is the session identity (e.g., "deacon", "mayor").
 
 Examples:

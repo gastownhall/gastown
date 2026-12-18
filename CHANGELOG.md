@@ -7,7 +7,74 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Blocked-on-human push path** — beads explicitly marked `blocked-on-human`
+  can no longer sit silently in a note (the hq-3xd class of 9-day stall). New
+  zero-LLM standing job (`human_wait_dog`, opt-in via
+  `patrols.human_wait_dog` in `mayor/daemon.json`, default interval 1h) scans
+  every town store for open beads carrying the explicit marker and surfaces
+  them two ways: ONE rolling digest bead in the town store (append-only cycle
+  log, top-N cap + total count — never mints a duplicate digest bead per
+  cycle) and a one-line session-start marker wired into `gt prime`. Every item
+  carries its bead ID as correlation id, and items unresolved for >= 48h are
+  stale and re-surface oldest-first until resolved. New CLI:
+  `gt humanwait digest|list|marker|mark|unmark` (`mark`/`unmark` set/clear the
+  label explicitly — the marker is never inferred from bead text, notes, or
+  status anywhere in the system). (ga-vvw)
+
+- **Desktop build libraries baked into the base image** — the `gastown-base`
+  image now installs `pkg-config` plus the
+  `libwayland-dev libx11-dev libxkbcommon-dev libxcursor-dev libxi-dev
+  libxrandr-dev libasound2-dev libudev-dev` development packages, so
+  in-container desktop builds (game rig `cargo --features desktop`,
+  bevy/winit) work across container recreation. Previously they existed
+  only as ephemeral container-level installs that were lost on recreate
+  (ga-j1d persistence gap). (hq-fu8q)
+
+- **Container entrypoint starts the Gas Town daemon** — `docker-entrypoint.sh`
+  now runs `gt daemon start` after the workspace install/refresh step. The
+  entrypoint executes on every container start (crash restart, `docker
+  restart`, `restart:always`), while `gt up` only runs on a full host boot —
+  previously a restarted container ran headless until an external monitor
+  started the daemon. The start is non-fatal (a failure logs a WARN and the
+  container keeps running), and the daemon ensures its own Dolt SQL server.
+  Note: deployments that override the entrypoint in compose (custom boot
+  sequences) must add `gt daemon start` to their override too. (hq-pexn)
+
+- **First-class recipient routing for event wakes** — events on the shared
+  `~/gt/.events.jsonl` stream can now carry a `recipient` field naming the
+  session an event is addressed to (conventionally the recipient's tmux
+  session name, matching `$GT_SESSION`). Producers use `events.LogTo` /
+  `events.LogFeedTo` (or `gt activity emit --recipient <session>`);
+  `gt mol await-signal` resolves its own identity from `--recipient` or
+  `$GT_SESSION` and, by default, wakes on broadcasts plus events addressed
+  to it while skipping events addressed to other sessions. `--recipient-only`
+  enables strict mode (wake only on self-addressed events) — the orphan-safe
+  mode where a session that cannot identify itself can never self-wake on
+  town-wide activity. Unparseable lines always wake (fail open).
+  `gt nudge` now addresses its event log entry to the resolved target
+  session. Broadcast behavior is unchanged for events without a recipient
+  and for waiters without an identity (legacy watchers, scripts, paneless
+  sessions). Wire-compatible: the field is `omitempty` and older readers
+  ignore it. (hq-35mv)
+
 ### Changed
+
+- **Wake-event producers are recipient-routed** — sling/hook (`gt sling`,
+  `gt hook`, `gt assign`, formula slinging), scheduler dispatch, single-
+  recipient direct mail, and escalation events now carry a `recipient` naming
+  the target's tmux session, resolved by the shared address→session resolver
+  (`resolveAddressToSession` in `internal/cmd/address_session.go`, matching
+  `await-signal`'s `$GT_SESSION` identity vocabulary). Unresolvable targets
+  (town sub-addresses, channels, queues, groups, wildcards, unknown forms)
+  stay broadcast — never guess. Fan-out/queue/channel mail and multi-target
+  escalations remain broadcast by design. This is the producer half of the
+  hq-35mv routing mechanism: inclusive await-signal waiters are unaffected
+  (they wake on broadcasts and self-addressed events); strict
+  `--recipient-only` waiters now stop waking on events meant for other
+  sessions. Consumer (formula) migration to strict awaits is a separate
+  reviewed change. (hq-afj9)
 
 - **Dolt 2.6.0 is now the minimum supported version** (was 2.0.7). `gt install`
   (with beads) and `gt doctor` refuse an older `dolt` binary, naming the

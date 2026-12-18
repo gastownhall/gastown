@@ -4,15 +4,17 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"strings"
 
 	"github.com/spf13/cobra"
 	"github.com/steveyegge/gastown/internal/channelevents"
 )
 
 var (
-	emitEventChannel string
-	emitEventType    string
-	emitEventPayload []string
+	emitEventChannel   string
+	emitEventType      string
+	emitEventPayload   []string
+	emitEventRecipient string
 )
 
 var moleculeEmitEventCmd = &cobra.Command{
@@ -27,14 +29,21 @@ EVENT FORMAT:
 Creates a JSON file at ~/gt/events/<channel>/<timestamp>.event:
   {"type": "...", "channel": "...", "timestamp": "...", "payload": {...}}
 
+RECIPIENT ROUTING:
+With --recipient, the event file carries a top-level "recipient" field
+naming the session it is addressed to (conventionally a tmux session name,
+matching $GT_SESSION). Default is broadcast (no recipient field). Inclusive
+await-event waiters wake on broadcasts and on events addressed to them;
+strict (--recipient-only) waiters wake only on events addressed to them.
+
 EXAMPLES:
   # Emit a MERGE_READY event for the refinery
   gt mol step emit-event --channel refinery --type MERGE_READY \
     --payload polecat=nux --payload branch=polecat/nux/gt-iw7m
 
-  # Emit a PATROL_WAKE event
+  # Emit a PATROL_WAKE event addressed at the game rig's refinery session
   gt mol step emit-event --channel refinery --type PATROL_WAKE \
-    --payload source=witness --payload queue_depth=3
+    --recipient ga-refinery --payload source=witness --payload queue_depth=3
 
   # Emit an MQ_SUBMIT event
   gt mol step emit-event --channel refinery --type MQ_SUBMIT \
@@ -44,9 +53,10 @@ EXAMPLES:
 
 // EmitEventResult is returned when an event is emitted.
 type EmitEventResult struct {
-	Path    string `json:"path"`
-	Channel string `json:"channel"`
-	Type    string `json:"type"`
+	Path      string `json:"path"`
+	Channel   string `json:"channel"`
+	Type      string `json:"type"`
+	Recipient string `json:"recipient,omitempty"` // addressed session; empty = broadcast
 }
 
 func init() {
@@ -56,6 +66,8 @@ func init() {
 		"Event type (required, e.g., 'MERGE_READY')")
 	moleculeEmitEventCmd.Flags().StringArrayVar(&emitEventPayload, "payload", nil,
 		"Payload key=value pairs (repeatable)")
+	moleculeEmitEventCmd.Flags().StringVar(&emitEventRecipient, "recipient", "",
+		"Address the event at this session (e.g., 'ga-refinery'); empty = broadcast")
 	moleculeEmitEventCmd.Flags().BoolVar(&moleculeJSON, "json", false,
 		"Output as JSON")
 	_ = moleculeEmitEventCmd.MarkFlagRequired("channel")
@@ -65,7 +77,7 @@ func init() {
 }
 
 func runMoleculeEmitEvent(cmd *cobra.Command, args []string) error {
-	path, err := channelevents.Emit(emitEventChannel, emitEventType, emitEventPayload)
+	path, err := channelevents.EmitAddressed(emitEventChannel, emitEventType, emitEventRecipient, emitEventPayload)
 	if err != nil {
 		return err
 	}
@@ -74,9 +86,10 @@ func runMoleculeEmitEvent(cmd *cobra.Command, args []string) error {
 		enc := json.NewEncoder(os.Stdout)
 		enc.SetIndent("", "  ")
 		return enc.Encode(EmitEventResult{
-			Path:    path,
-			Channel: emitEventChannel,
-			Type:    emitEventType,
+			Path:      path,
+			Channel:   emitEventChannel,
+			Type:      emitEventType,
+			Recipient: strings.TrimSpace(emitEventRecipient),
 		})
 	}
 

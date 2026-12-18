@@ -55,18 +55,38 @@ func NewResolver(b *beads.Beads, townRoot string) *Resolver {
 	}
 }
 
+// HumanRecipientAddress is the canonical mail address of the human operator
+// (the overseer). Unlike agents, the overseer has no agent bead; mail is
+// persisted in the town store and delivered via the overseer session banner
+// (hq-ntrc).
+const HumanRecipientAddress = "overseer"
+
+// HumanAliasAddress is the well-known flag-style alias listed by
+// 'gt mail directory' and 'gt mail' help for the human recipient.
+const HumanAliasAddress = "--human"
+
 // Resolve resolves an address to a list of recipients.
 // Resolution order:
+// 0. Well-known human alias "--human" → overseer
 // 1. Contains '/' → agent address or pattern (direct delivery)
 // 2. Starts with '@' → special pattern (@town, @crew, etc.)
 // 3. Starts with explicit prefix → use that type (group:, queue:, channel:)
-// 4. Otherwise → lookup by name: group → queue → channel
+// 4. Otherwise → lookup by name: group → queue → channel (well-known
+//    human "overseer" resolved as fallback)
 func (r *Resolver) Resolve(address string) ([]Recipient, error) {
 	return r.resolveWithVisited(address, make(map[string]bool))
 }
 
 // resolveWithVisited resolves an address while threading cycle detection state.
 func (r *Resolver) resolveWithVisited(address string, visited map[string]bool) ([]Recipient, error) {
+	// 0. Well-known human alias: "--human" is documented (mail help and
+	// 'gt mail directory') as the address for the human overseer, but send
+	// rejected it. Resolve the literal alias to the canonical recipient
+	// (hq-ntrc). Exact match only — no group can shadow this name.
+	if address == HumanAliasAddress {
+		return []Recipient{{Address: HumanRecipientAddress, Type: RecipientAgent}}, nil
+	}
+
 	// 1. Explicit prefix takes precedence
 	if strings.HasPrefix(address, "group:") {
 		name := strings.TrimPrefix(address, "group:")
@@ -342,6 +362,15 @@ func (r *Resolver) resolveByNameWithVisited(name string, visited map[string]bool
 	}
 
 	if conflictCount == 0 {
+		// Well-known human address: "overseer" (the human operator) is not a
+		// beads-native group/queue/channel, so the lookups above never match
+		// it. Resolve it directly instead of failing — this is the canonical
+		// human recipient address for host-side alert delivery (hq-ntrc).
+		// A beads-native group named "overseer" still takes precedence
+		// (conflictCount > 0) so group semantics are never shadowed.
+		if name == HumanRecipientAddress {
+			return []Recipient{{Address: HumanRecipientAddress, Type: RecipientAgent}}, nil
+		}
 		return nil, fmt.Errorf("unknown address: %s (not a group, queue, or channel)", name)
 	}
 

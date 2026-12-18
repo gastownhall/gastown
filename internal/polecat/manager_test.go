@@ -818,6 +818,124 @@ func TestAddWithOptions_HasAgentsMD(t *testing.T) {
 	}
 }
 
+// TestAddWithOptions_AgentBeadSeedsCleanupClean verifies that a freshly spawned
+// polecat seeds cleanup_status=clean on its agent bead at creation time
+// (hq-gs3g residual 2). Without it a pool-init'd idle polecat reads
+// cleanup_status=<missing>, the workstate classifier blocks it NEEDS_RECOVERY,
+// and phantom recovery blocks polecat capacity until the polecat works once
+// and self-reports. `gt done` overwrites the seed with the real self-report.
+func TestAddWithOptions_AgentBeadSeedsCleanupClean(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("test uses Unix shell script mock for bd")
+	}
+
+	// Mock bd that captures the args of every create call so the agent-bead
+	// description can be asserted.
+	binDir := t.TempDir()
+	createLog := filepath.Join(t.TempDir(), "create-args.log")
+	script := fmt.Sprintf(`#!/bin/sh
+cmd=""
+for arg in "$@"; do
+  case "$arg" in
+    --*) ;;
+    *) cmd="$arg"; break ;;
+  esac
+done
+case "$cmd" in
+  create)
+    printf '%%s\n' "$*" >> %s
+    bead_id="mock-1"
+    for arg in "$@"; do
+      case "$arg" in
+        --id=*) bead_id="${arg#--id=}" ;;
+      esac
+    done
+    echo "{\"id\":\"$bead_id\",\"status\":\"open\",\"created_at\":\"2025-01-01T00:00:00Z\"}"
+    exit 0
+    ;;
+  init|config|update|slot|reopen|migrate)
+    exit 0
+    ;;
+  show|list)
+    printf '[]\n'
+    exit 0
+    ;;
+  *)
+    exit 0
+    ;;
+esac
+`, createLog)
+	if err := os.WriteFile(filepath.Join(binDir, "bd"), []byte(script), 0755); err != nil {
+		t.Fatalf("write mock bd: %v", err)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	root := t.TempDir()
+
+	// Create mayor/rig directory structure (repo base when no .repo.git).
+	mayorRig := filepath.Join(root, "mayor", "rig")
+	if err := os.MkdirAll(mayorRig, 0755); err != nil {
+		t.Fatalf("mkdir mayor/rig: %v", err)
+	}
+	cmd := exec.Command("git", "init")
+	cmd.Dir = mayorRig
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("git init: %v\n%s", err, out)
+	}
+	if err := os.WriteFile(filepath.Join(mayorRig, "README.md"), []byte("# test\n"), 0644); err != nil {
+		t.Fatalf("write README.md: %v", err)
+	}
+	mayorGit := git.NewGit(mayorRig)
+	if err := mayorGit.Add("README.md"); err != nil {
+		t.Fatalf("git add: %v", err)
+	}
+	if err := mayorGit.Commit("init"); err != nil {
+		t.Fatalf("git commit: %v", err)
+	}
+	// AddWithOptions needs origin/main to exist.
+	cmd = exec.Command("git", "remote", "add", "origin", mayorRig)
+	cmd.Dir = mayorRig
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("git remote add: %v\n%s", err, out)
+	}
+	cmd = exec.Command("git", "update-ref", "refs/remotes/origin/main", "HEAD")
+	cmd.Dir = mayorRig
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("git update-ref: %v\n%s", err, out)
+	}
+
+	// Rig-level .beads redirect to mayor/rig/.beads.
+	rigBeads := filepath.Join(root, ".beads")
+	if err := os.MkdirAll(rigBeads, 0755); err != nil {
+		t.Fatalf("mkdir rig .beads: %v", err)
+	}
+	mayorBeads := filepath.Join(mayorRig, ".beads")
+	if err := os.MkdirAll(mayorBeads, 0755); err != nil {
+		t.Fatalf("mkdir mayor/rig/.beads: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(rigBeads, "redirect"), []byte("mayor/rig/.beads\n"), 0644); err != nil {
+		t.Fatalf("write rig redirect: %v", err)
+	}
+
+	r := &rig.Rig{
+		Name: "rig",
+		Path: root,
+	}
+	m := NewManager(r, git.NewGit(root), nil)
+
+	if _, err := m.AddWithOptions("CleanSeed", AddOptions{}); err != nil {
+		t.Fatalf("AddWithOptions: %v", err)
+	}
+
+	logData, err := os.ReadFile(createLog)
+	if err != nil {
+		t.Fatalf("read create log (agent bead never created?): %v", err)
+	}
+	if !strings.Contains(string(logData), "cleanup_status: clean") {
+		t.Errorf("agent bead creation did not seed cleanup_status: clean\ncreate args:\n%s", logData)
+	}
+}
+
 // TestReconcilePoolWith tests all permutations of directory and session existence.
 // This is the core allocation policy logic.
 //

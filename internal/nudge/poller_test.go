@@ -1,11 +1,13 @@
 package nudge
 
 import (
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/steveyegge/gastown/internal/util"
@@ -180,4 +182,65 @@ func TestSetProcessGroup_InstallsCancelHook(t *testing.T) {
 	if cmd.Cancel == nil {
 		t.Fatal("SetProcessGroup() should install a cancel hook")
 	}
+}
+
+// hq-vnpp: StartPoller must never self-spawn the test binary. Under
+// `go test`, os.Executable() is <pkg>.test; executing it detached with
+// "nudge-poller <session>" args re-runs the whole suite (positional args
+// are ignored) and each copy can spawn more copies — the 2026-12-16
+// fork-bomb incident (~800 orphaned daemon.test processes, 27.5GB RSS).
+func TestStartPoller_RefusesTestBinarySelfSpawn(t *testing.T) {
+	townRoot := t.TempDir()
+	session := "gt-gastown-crew-bear"
+
+	// We are running inside the nudge test binary, so os.Executable()
+	// resolves to <pkg>.test and StartPoller must refuse.
+	pid, err := StartPoller(townRoot, session)
+	if !errors.Is(err, ErrSpawnRefusedTestBinary) {
+		t.Fatalf("StartPoller() error = %v, want ErrSpawnRefusedTestBinary", err)
+	}
+	if pid != 0 {
+		t.Errorf("StartPoller() pid = %d, want 0 on refusal", pid)
+	}
+	if !strings.Contains(err.Error(), filepath.Base(exePath(t))) {
+		t.Errorf("refusal error should name the offending executable, got: %v", err)
+	}
+
+	// A refused spawn must leave no poller state behind.
+	pidFile := pollerPidFile(townRoot, session)
+	if _, err := os.Stat(pidFile); !os.IsNotExist(err) {
+		t.Error("refused spawn must not write a poller PID file")
+	}
+}
+
+func TestIsTestBinary(t *testing.T) {
+	cases := []struct {
+		path string
+		want bool
+	}{
+		{"/tmp/go-build392718253/b001/daemon.test", true},
+		{"nudge.test", true},
+		{"/usr/local/bin/gt", false},
+		{"/home/agent/gtbin/gt", false},
+		{"/tmp/nudge.test.exe", true}, // Windows test binary
+		{"/tmp/gt.test.bak", false},
+		{"/tmp/test", false},
+		{"/tmp/my.test.tool", false},
+		{"", false},
+	}
+	for _, c := range cases {
+		if got := isTestBinary(c.path); got != c.want {
+			t.Errorf("isTestBinary(%q) = %v, want %v", c.path, got, c.want)
+		}
+	}
+}
+
+// exePath returns the current executable path for test assertions.
+func exePath(t *testing.T) string {
+	t.Helper()
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable(): %v", err)
+	}
+	return exe
 }

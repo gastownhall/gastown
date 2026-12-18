@@ -984,6 +984,15 @@ const GUPPViolationTimeout = constants.GUPPViolationTimeout
 // listAgentBeadsJSON queries both the issues and wisps tables for agent beads
 // and unmarshals the combined results into the provided slice pointer.
 // The wisps query is best-effort (gracefully ignored if table doesn't exist).
+//
+// ROUTING (ga-d6v item 3 / hq-1xbt): agent beads live in the town/hq DB by
+// design (beads.ForAgentBead), so both queries are pinned to the town beads
+// dir — cmd.Dir=TownRoot plus bdReadOnlyPinnedEnv(<town>/.beads), which sets
+// BEADS_DIR and the Dolt target env and strips inherited target selectors.
+// Do not relax the pin to cwd-dependent discovery: an earlier build leaked
+// these queries to rig DBs (21x game, 7x gastown, measured via
+// /tmp/bd-wrapper.log) where they read silently empty. Current attribution is
+// 100% hq (re-measured 2026-12-15T21:37-21:40Z, same log).
 func (d *Daemon) listAgentBeadsJSON(dest interface{}) error {
 	// Query issues table (backward compat during migration)
 	cmd := exec.Command(d.bdPath, "list", "--label=gt:agent", "--json", "--flat") //nolint:gosec // G204: bd is a trusted internal tool

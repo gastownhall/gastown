@@ -17,6 +17,7 @@ import (
 	"github.com/steveyegge/gastown/internal/constants"
 	"github.com/steveyegge/gastown/internal/deacon"
 	"github.com/steveyegge/gastown/internal/nudge"
+	"github.com/steveyegge/gastown/internal/polecat"
 	"github.com/steveyegge/gastown/internal/runtime"
 	"github.com/steveyegge/gastown/internal/session"
 	"github.com/steveyegge/gastown/internal/style"
@@ -130,8 +131,11 @@ It tracks consecutive failures and determines when force-kill is warranted.
 
 The detection protocol:
 1. Send HEALTH_CHECK nudge to the agent
-2. Wait for agent to update their bead (configurable timeout, default 30s)
-3. If no activity update, increment failure counter
+2. Wait for a response signal (configurable timeout, default 30s):
+   - the agent updates their bead, or
+   - the agent's heartbeat store advances ('gt heartbeat' / 'gt deacon heartbeat'), or
+   - the agent's tmux session shows new activity
+3. If no response signal, increment failure counter
 4. After N consecutive failures (default 3), recommend force-kill
 
 Exit codes:
@@ -223,10 +227,15 @@ Examples:
 
 var deaconResumeCmd = &cobra.Command{
 	Use:   "resume",
-	Short: "Resume the Deacon to allow patrol actions",
+	Short: "Resume the Deacon to allow patrol actions (human-only)",
 	Long: `Resume the Deacon so it can perform patrol actions again.
 
-This removes the pause file and allows the Deacon to work normally.`,
+This removes the pause file and allows the Deacon to work normally.
+
+HUMAN-ONLY (pause-law-D5): agent sessions (GT_ROLE/BD_ACTOR set) are
+refused — a paused Deacon is never auto-resumed by the patrol itself.
+Humans debugging from inside an agent session must run:
+  env -u GT_ROLE -u BD_ACTOR gt deacon resume`,
 	RunE: runDeaconResume,
 }
 
@@ -924,6 +933,14 @@ func runDeaconHealthCheck(cmd *cobra.Command, args []string) error {
 		baselineTime = time.Now()
 	}
 
+	// Capture the agent's heartbeat-store timestamp (hq-cqya). Heartbeat writes
+	// never advance the agent bead's updated_at on their own, so an agent that
+	// proves responsiveness by refreshing its heartbeat ('gt heartbeat' /
+	// 'gt deacon heartbeat') would otherwise look unresponsive and accumulate
+	// failures toward a force-kill. Only agents that actually have a heartbeat
+	// store contribute this signal.
+	baselineHeartbeat, haveHeartbeatStore := getAgentHeartbeatTime(townRoot, beadID, sessionName)
+
 	// Also capture baseline tmux session activity time.
 	// This is the secondary response signal: if the session shows new output
 	// after our nudge, the agent is alive and processing — even if it hasn't
@@ -954,6 +971,19 @@ func runDeaconHealthCheck(cmd *cobra.Command, args []string) error {
 			if err == nil && newTime.After(baselineTime) {
 				responded = true
 				goto Done
+			}
+
+			// Heartbeat signal: the agent's heartbeat store advanced after the
+			// nudge (hq-cqya). Heartbeat writes do not advance the bead's
+			// updated_at, so this is the only response signal for agents that
+			// prove liveness by refreshing their heartbeat instead of writing
+			// to their bead.
+			if haveHeartbeatStore {
+				newHeartbeat, ok := getAgentHeartbeatTime(townRoot, beadID, sessionName)
+				if ok && newHeartbeat.After(baselineHeartbeat) {
+					responded = true
+					goto Done
+				}
 			}
 
 			// Secondary signal: tmux session activity (prose/command response)
@@ -994,6 +1024,15 @@ Done:
 	// Check if force-kill threshold reached
 	if agentState.ShouldForceKill(healthCheckFailures) {
 		fmt.Printf("%s Agent %s should be force-killed\n", style.Bold.Render("✗"), agent)
+		// Killed-turn RESUME duty (spec R4): the factory is about to kill this
+		// agent's session. Record a named external RESUME owner + automatic
+		// re-trigger (resumer triple) on its deadline-bearing work so the
+		// factory does not wait for a human to notice. Best-effort store
+		// bookkeeping only — pause law: no scheduler surgery, no spawning.
+		if ids := registerKilledTurnResume(townRoot, agent, "deacon"); len(ids) > 0 {
+			fmt.Printf("%s Recorded resumer triple (agent=deacon, mechanism=%s) on deadline-bearing bead(s): %s\n",
+				style.Dim.Render("↻"), killedTurnMechanism, strings.Join(ids, ", "))
+		}
 		return NewSilentExit(2) // Exit code 2 = should force-kill
 	}
 
@@ -1064,6 +1103,15 @@ func runDeaconForceKill(cmd *cobra.Command, args []string) error {
 	// Step 3: Update agent bead state (optional - best effort)
 	fmt.Printf("%s Updating agent bead state to 'killed'...\n", style.Dim.Render("3."))
 	updateAgentBeadState(townRoot, agent, "killed", reason)
+
+	// Step 3b: Killed-turn RESUME duty (spec R4): record a named external
+	// RESUME owner + automatic re-trigger (resumer triple) on the killed
+	// agent's deadline-bearing work. Best-effort store bookkeeping only —
+	// pause law: no scheduler surgery, no spawning.
+	if ids := registerKilledTurnResume(townRoot, agent, "deacon"); len(ids) > 0 {
+		fmt.Printf("%s Recorded resumer triple (agent=deacon, mechanism=%s) on deadline-bearing bead(s): %s\n",
+			style.Dim.Render("3b."), killedTurnMechanism, strings.Join(ids, ", "))
+	}
 
 	// Step 4: Notify mayor (optional)
 	if !forceKillSkipNotify {
@@ -1194,6 +1242,40 @@ func getAgentBeadUpdateTime(townRoot, beadID string) (time.Time, error) {
 	}
 
 	return time.Parse(time.RFC3339, issues[0].UpdatedAt)
+}
+
+// getAgentHeartbeatTime returns the latest liveness timestamp from the agent's
+// heartbeat store — the signal that heartbeat writes actually advance. Returns
+// a zero time and false when the agent has no heartbeat store yet, so callers
+// can fall back to their other liveness signals.
+//
+// The Deacon's authoritative store is deacon/heartbeat.json (written by
+// 'gt deacon heartbeat' and by 'gt heartbeat' when GT_ROLE=deacon); a
+// malformed or legacy file falls back to the file mtime, mirroring the
+// stuck-agent-dog plugin. Every other agent uses the session heartbeat store
+// written by 'gt heartbeat' (.runtime/heartbeats/<session>.json).
+//
+// This exists because heartbeat writes do not advance the agent bead's
+// updated_at on their own: treating a bead update as the only response signal
+// produced false "unresponsive" verdicts — and force-kill restarts — against
+// healthy agents that prove liveness through their heartbeat store (hq-cqya).
+func getAgentHeartbeatTime(townRoot, beadID, sessionName string) (time.Time, bool) {
+	if beadID == beads.DeaconBeadIDTown() {
+		if hb := deacon.ReadHeartbeat(townRoot); hb != nil && !hb.Timestamp.IsZero() {
+			return hb.Timestamp, true
+		}
+		// Malformed or unreadable JSON: the file mtime is still a valid
+		// liveness signal (stuck-agent-dog applies the same fallback).
+		if fi, err := os.Stat(deacon.HeartbeatFile(townRoot)); err == nil {
+			return fi.ModTime(), true
+		}
+		return time.Time{}, false
+	}
+
+	if hb := polecat.ReadSessionHeartbeat(townRoot, sessionName); hb != nil && !hb.Timestamp.IsZero() {
+		return hb.Timestamp, true
+	}
+	return time.Time{}, false
 }
 
 // sendMail sends a mail message using gt mail send.
@@ -1351,8 +1433,43 @@ func runDeaconPause(cmd *cobra.Command, args []string) error {
 	return nil
 }
 
+// deaconResumeAgentCaller returns a non-empty identity string when the current
+// process runs inside a Gas Town agent session (GT_ROLE or BD_ACTOR is set at
+// tmux spawn), or "" when running as a human. Used by human-only commands like
+// 'gt deacon resume' to enforce pause-law-D5 (hq-u1vg).
+func deaconResumeAgentCaller() string {
+	if role := os.Getenv("GT_ROLE"); role != "" {
+		return "GT_ROLE=" + role
+	}
+	if actor := os.Getenv("BD_ACTOR"); actor != "" {
+		return "BD_ACTOR=" + actor
+	}
+	return ""
+}
+
 // runDeaconResume resumes the Deacon to allow patrol actions.
+//
+// Pause-law-D5 (hq-u1vg): a human pause is a hard gate — only a human may lift
+// it. Agent sessions carry GT_ROLE/BD_ACTOR (set at tmux spawn); this command
+// REFUSES those callers unconditionally so a patrol cycle can never auto-resume
+// itself — not even after a daemon restart or watchdog kill. The 2026-12-16
+// 00:33Z near-miss ran 'gt deacon resume' as a patrol cycle's FIRST action,
+// before checking pause state, and briefly lifted a human pause; the 00:18Z
+// cycle handled the identical trigger correctly by refusing. Humans debugging
+// from inside an agent session must use:
+//
+//	env -u GT_ROLE -u BD_ACTOR gt deacon resume
 func runDeaconResume(cmd *cobra.Command, args []string) error {
+	// Agent-caller gate: refuse before any pause state is touched.
+	if caller := deaconResumeAgentCaller(); caller != "" {
+		msg := "REFUSED: 'gt deacon resume' is a human-only command (pause-law-D5): " +
+			"caller is an agent session (" + caller + "). " +
+			"A human pause may only be lifted by a human; the Deacon patrol must NEVER auto-resume. " +
+			"Human override from this session: env -u GT_ROLE -u BD_ACTOR gt deacon resume"
+		fmt.Fprintln(os.Stderr, msg)
+		return errors.New("resume refused: human-only command (pause-law-D5)")
+	}
+
 	townRoot, err := workspace.FindFromCwdOrError()
 	if err != nil {
 		return fmt.Errorf("not in a Gas Town workspace: %w", err)

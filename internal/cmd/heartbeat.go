@@ -89,12 +89,13 @@ const deaconBeadHeartbeatSyncThreshold = deacon.HeartbeatStaleThreshold / 2
 var deaconAgentBeadHeartbeatSync = syncDeaconAgentBeadHeartbeat
 
 func syncDeaconHeartbeatStores(townRoot, action string) error {
-	var err error
-	if action != "" {
-		err = deacon.TouchWithAction(townRoot, action, 0, 0)
-	} else {
-		err = deacon.Touch(townRoot)
-	}
+	// hq-quze: the heartbeat file carries a real agent census. The counts
+	// used to be hardcoded 0/0, so the dashboard and gt-health-watch read
+	// "zero healthy agents" during normal operation while tmux sessions were
+	// alive. Both the action and no-action paths go through TouchWithAction;
+	// an empty action simply omits last_action (omitempty), matching Touch.
+	healthy, unhealthy := deaconAgentCensusFn()
+	err := deacon.TouchWithAction(townRoot, action, healthy, unhealthy)
 	deaconAgentBeadHeartbeatSync(townRoot)
 	return err
 }

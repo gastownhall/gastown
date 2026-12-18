@@ -38,6 +38,17 @@ type RestartTrackerConfig struct {
 	// quota_dog patrol to rotate accounts (5m cadence), short enough to
 	// recover quickly when the limit resets.
 	PauseBackoff time.Duration `json:"pause_backoff,omitempty"`
+
+	// CrashLoopTTL is the maximum time a crash-loop flag (CrashLoopSince)
+	// may persist once its backoff has expired, for agents NOT observed
+	// healthy (hq-2tkg). Previously the flag only cleared via manual
+	// 'gt daemon clear-backoff', which disabled the auto-restart safety net
+	// indefinitely (2026-12-16 overnight: the deacon's flag held 8+ hours
+	// past backoff_until expiry while the deacon was alive and healthy).
+	// With a TTL the guard hold is bounded: after the TTL the flag clears,
+	// one restart attempt is allowed, and a genuine crash loop re-escalates
+	// within CrashLoopWindow. Default 30m.
+	CrashLoopTTL time.Duration `json:"crash_loop_ttl,omitempty"`
 }
 
 // DefaultRestartTrackerConfig returns the default restart tracker configuration.
@@ -50,6 +61,7 @@ func DefaultRestartTrackerConfig() RestartTrackerConfig {
 		CrashLoopCount:    5,
 		StabilityPeriod:   30 * time.Minute,
 		PauseBackoff:      60 * time.Second,
+		CrashLoopTTL:      30 * time.Minute,
 	}
 }
 
@@ -76,6 +88,9 @@ func (c RestartTrackerConfig) withDefaults() RestartTrackerConfig {
 	}
 	if c.PauseBackoff <= 0 {
 		c.PauseBackoff = d.PauseBackoff
+	}
+	if c.CrashLoopTTL <= 0 {
+		c.CrashLoopTTL = d.CrashLoopTTL
 	}
 	return c
 }
@@ -260,6 +275,59 @@ func (rt *RestartTracker) IsInCrashLoop(agentID string) bool {
 	return !info.CrashLoopSince.IsZero()
 }
 
+// AutoClearExpiredCrashLoop implements the hq-2tkg auto-clear of stale
+// crash-loop backoff state. The crash-loop flag (CrashLoopSince) previously
+// held the restart guard until a human ran 'gt daemon clear-backoff' — the
+// 2026-12-16 overnight incident left the deacon's auto-restart safety net
+// disabled for 8+ hours AFTER backoff_until expired, while the deacon was
+// alive and healthy (the flag was set by a false-positive stuck kill).
+//
+// The flag now auto-clears when BOTH conditions hold:
+//
+//  1. backoff_until has passed — no active backoff window; and
+//  2. either:
+//     a. the agent is observed healthy (caller-supplied liveness probe:
+//     fresh heartbeat or live pane frontend). The flag is then stale,
+//     typically left by a false-positive kill of a working agent; or
+//     b. the flag has aged past CrashLoopTTL — a bounded hold for genuinely
+//     unhealthy/dead agents so the restart safety net re-engages instead of
+//     waiting forever for manual intervention.
+//
+// healthy must be supplied by the caller: the tracker itself has no liveness
+// signal. Returns whether state was cleared and a short reason for logging.
+func (rt *RestartTracker) AutoClearExpiredCrashLoop(agentID string, healthy bool, now time.Time) (bool, string) {
+	rt.mu.Lock()
+	defer rt.mu.Unlock()
+
+	info, exists := rt.state.Agents[agentID]
+	if !exists || info.CrashLoopSince.IsZero() {
+		return false, ""
+	}
+	if now.Before(info.BackoffUntil) {
+		// Backoff window still active — the guard stays engaged; this is the
+		// restart-throttling the crash-loop state exists for.
+		return false, ""
+	}
+
+	if healthy {
+		rt.clearCrashLoopLocked(info)
+		return true, "agent observed healthy after backoff expiry"
+	}
+	if now.Sub(info.CrashLoopSince) >= rt.config.CrashLoopTTL {
+		rt.clearCrashLoopLocked(info)
+		return true, fmt.Sprintf("crash-loop flag aged past %s TTL", rt.config.CrashLoopTTL)
+	}
+	return false, ""
+}
+
+// clearCrashLoopLocked zeroes the crash-loop bookkeeping for an agent.
+// Caller must hold rt.mu.
+func (rt *RestartTracker) clearCrashLoopLocked(info *AgentRestartInfo) {
+	info.CrashLoopSince = time.Time{}
+	info.RestartCount = 0
+	info.BackoffUntil = time.Time{}
+}
+
 // GetBackoffRemaining returns how long until the agent can be restarted.
 func (rt *RestartTracker) GetBackoffRemaining(agentID string) time.Duration {
 	rt.mu.RLock()
@@ -282,11 +350,8 @@ func (rt *RestartTracker) ClearCrashLoop(agentID string) {
 	rt.mu.Lock()
 	defer rt.mu.Unlock()
 
-	info, exists := rt.state.Agents[agentID]
-	if exists {
-		info.CrashLoopSince = time.Time{}
-		info.RestartCount = 0
-		info.BackoffUntil = time.Time{}
+	if info, exists := rt.state.Agents[agentID]; exists {
+		rt.clearCrashLoopLocked(info)
 	}
 }
 

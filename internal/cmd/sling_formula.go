@@ -507,11 +507,13 @@ func runSlingFormula(ctx context.Context, args []string) (err error) {
 	}
 	fmt.Printf("%s Attached to hook (status=hooked)\n", style.Bold.Render("✓"))
 
-	// Log sling event to activity feed (formula slinging)
+	// Log sling event to activity feed (formula slinging; recipient-routed:
+	// addressed to the hooked target's session — hq-35mv phase 2, unresolved
+	// → broadcast).
 	actor := detectActor()
 	payload := events.SlingPayload(wispRootID, targetAgent)
 	payload["formula"] = formulaName
-	_ = events.LogFeed(events.TypeSling, actor, payload)
+	_ = logFeedToAddress(targetAgent, events.TypeSling, actor, payload)
 
 	// Update agent bead's hook_bead field (ZFC: agents track their current work)
 	// Note: formula slinging uses town root as workDir (no polecat-specific path)

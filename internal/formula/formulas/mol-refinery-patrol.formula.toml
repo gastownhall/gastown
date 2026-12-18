@@ -88,12 +88,47 @@ resolve that placeholder with this rule:
 You MUST process steps in strict DAG order. Walk through each step sequentially,
 unless you are explicitly told to skip to a step.
 
+## Pane-Owner Guard (hq-wwh5)
+
+Town sessions must verify they still own their tmux pane generation before
+mutating town state. Echo-wake orphans and superseded predecessors (the
+hq-ccc ghost-race family) keep running after their pane is killed or
+respawned and then double-burn patrol wisps, double-dispatch work, and eat
+handoff mail from the fresh generation.
+
+`gt pane-owner` correlates $OPENCODE_SESSION_ID with the pane bound via
+$GT_SESSION (pane_pid → process-start → session-created recipe) and exits:
+
+- **0 = owner** — this session was created at the pane's start; proceed.
+- **1 = superseded/paneless** — another generation owns the pane, or this
+  session is not pane-bound at all; STAND DOWN (see the pane-owner-check
+  step for the protocol).
+- **2 = unknown** — cannot determine; FAIL OPEN and proceed. The
+  daemon-side reaper (handoff-reap, c420cd8e) is the backstop. Never stand
+  down on exit 2.
+
+Compaction never false-positives: a compacted session keeps its id and
+created time, so it stays inside its birth window.
+
+Wiring: the `pane-owner-check` step runs the guard once at cycle start.
+Every step that performs a town mutation (MR lifecycle ops via `gt mq`,
+bd create/update/close, wisp ops, patrol report/handoff) re-runs
+`gt pane-owner` immediately before its mutating commands, because a long
+cycle can outlive its pane generation.
+
+Stand-down rule (exit 1 anywhere): stop mutating immediately. Do NOT run
+`gt patrol report`, do NOT hand off, do NOT close or create beads/wisps, do
+NOT send mail or nudge (orphan noise). Log the stand-down and end the turn;
+cleanup belongs to the daemon-side reaper, not to a session that no longer
+owns its pane.
+
 ## Abbreviated Patrol Mode (Idle Effort Tuning)
 
 When `await-event` outputs `EFFORT: reduced`, run an ABBREVIATED patrol.
 This happens when idle_cycles >= {{idle_effort_threshold}} (no events on channel).
 
 Abbreviated patrol rules:
+- **pane-owner-check**: ALWAYS run (cheap; a superseded session must not mutate anything this cycle).
 - **inbox-check**: Run `gt mail drain` and quick inbox check. Skip individual message processing unless new MERGE_READY found.
 - **queue-scan**: Quick `gt mq list` check. If queue is empty, skip directly to check-integration-branches.
 - **merged-pr-sweep**: Run even in reduced mode when queue-scan found queued MRs.
@@ -108,7 +143,7 @@ When `await-event` outputs `EFFORT: full`, run all steps thoroughly (normal mode
 
 The goal: idle cycles should burn ~10% of the tokens a full patrol uses."""
 formula = "mol-refinery-patrol"
-version = 16
+version = 18
 
 [vars]
 [vars.wisp_type]
@@ -184,14 +219,64 @@ description = "Beads prefix for this rig (e.g., gt for gastown, la for laser)"
 default = "gt"
 
 [[steps]]
+id = "pane-owner-check"
+title = "Verify pane ownership before mutating town state"
+description = """
+Confirm this session still owns the tmux pane generation it was born in
+before doing any town mutation (hq-wwh5 — wires the `gt pane-owner` guard
+into the refinery patrol; see the Pane-Owner Guard section in the formula
+preamble).
+
+```bash
+gt pane-owner
+```
+
+Handle the exit code:
+
+- **0 (owner)** — proceed to inbox-check.
+- **2 (unknown)** — FAIL OPEN: log "pane-owner: unknown — proceeding" and
+  continue the cycle. NEVER stand down on an undeterminable verdict; a tmux
+  or serve hiccup must not freeze the rig.
+- **1 (superseded/paneless)** — STAND DOWN. Another generation owns this
+  pane (the pane was respawned and a fresh session took the role), or this
+  session is a paneless echo-wake orphan. Any mutation you make from here
+  races the fresh generation: double-burned patrol wisps, double-processed
+  merge queue, eaten handoff mail (hq-ccc ghost-race family).
+
+**Stand-down protocol (exit 1):**
+1. Run NO further steps this cycle — especially no town mutations: no MR
+   lifecycle ops, no bd create/update/close, no wisp ops.
+2. Do NOT run `gt patrol report` and do NOT hand off. The patrol wisp chain
+   belongs to the session that owns the pane now; closing/creating wisps
+   from here double-burns the chain.
+3. Do NOT send mail or nudge (orphan noise).
+4. Log "pane-owner: superseded/paneless — standing down, exiting" and end
+   the turn. Session cleanup is the daemon-side reaper's job (handoff-reap,
+   c420cd8e); the stuck-agent detector is the backstop if the pane itself
+   is gone.
+
+This check is cheap (one tmux query + serve session list) and runs EVERY
+cycle, abbreviated mode included — a superseded session must not mutate
+anything, even in an idle cycle.
+"""
+
+[[steps]]
 id = "inbox-check"
 title = "Check refinery mail"
+needs = ["pane-owner-check"]
 description = """
-First, clean up wisps from previous cycles (closed wisps + abandoned wisps):
+First, preview wisp cleanup from previous cycles (NON-DESTRUCTIVE preview only):
 ```bash
-bd mol wisp gc --closed --force
-bd mol wisp gc --age 1h --force
+bd mol wisp gc --closed --dry-run
+bd mol wisp gc --age 1h --dry-run
 ```
+
+> **HAZARD RULE (ga-g2o):** Never run `bd mol wisp gc --force` from this patrol.
+> Unscoped wisp GC destroyed live merge-request wisps (ga-wisp-32g) and closed
+> MR evidence (ga-wisp-0e1); wisps are dolt_ignore, so the loss is unrecoverable.
+> Review the dry-run output and report suspicious wisps by mail instead — actual
+> cleanup belongs to the reaper dog, which excludes gt:merge-request-labeled
+> wisps since ga-g2o.
 
 Then check mail for MERGE_READY submissions, escalations, and messages.
 
@@ -292,6 +377,11 @@ needs = ["queue-scan"]
 description = """
 Sweep queued MRs for PRs that were merged outside the refinery flow.
 
+> **PANE-OWNER RE-CHECK (hq-wwh5):** run `gt pane-owner` before `gt mq
+> post-merge` below (MR lifecycle: closes the MR bead, deletes the remote
+> branch). Exit 0/2 → proceed. Exit 1 → stand down per the pane-owner-check
+> step protocol (no MR ops, no patrol report, no handoff, no mail).
+
 This step prevents owner-merged PRs from rotting in the queue, including fork-head
 and deleted-head PRs. Use exactly one authoritative lookup path:
 
@@ -329,6 +419,11 @@ title = "Merge rehearsal"
 needs = ["merged-pr-sweep"]
 description = """
 Pick next branch from queue. Rehearse an ancestry-preserving merge against the MR's effective target branch.
+
+> **PANE-OWNER RE-CHECK (hq-wwh5):** run `gt pane-owner` before the `bd create`
+> below (conflict-resolution task = bead creation). Exit 0/2 → proceed.
+> Exit 1 → stand down per the pane-owner-check step protocol (no bead
+> creates, no patrol report, no handoff, no mail).
 
 **Config: integration_branch_refinery_enabled = {{integration_branch_refinery_enabled}}**
 **Config: target_branch = {{target_branch}}**
@@ -542,6 +637,11 @@ id = "handle-failures"
 title = "Handle quality check or test failures"
 needs = ["quality-review"]
 description = """
+> **PANE-OWNER RE-CHECK (hq-wwh5):** run `gt pane-owner` before the `bd update`
+> (failure notes) and `bd create` (pre-existing-failure bug) below. Exit 0/2 →
+> proceed. Exit 1 → stand down per the pane-owner-check step protocol (no
+> bead mutations, no patrol report, no handoff, no mail).
+
 **VERIFICATION GATE**: This step enforces the Beads Promise.
 
 If all checks and tests PASSED: This step auto-completes. Proceed to merge.
@@ -613,6 +713,13 @@ needs = ["handle-failures"]
 description = """
 Merge and push. CRITICAL: verified post-merge cleanup comes immediately after push;
 send MERGED only after `gt mq post-merge` succeeds.
+
+> **PANE-OWNER RE-CHECK (hq-wwh5):** run `gt pane-owner` before the merge/push
+> and `gt mq post-merge` below (the core MR-lifecycle mutation). Exit 0/2 →
+> proceed. Exit 1 → stand down per the pane-owner-check step protocol (no
+> merges/pushes/post-merge, no patrol report, no handoff, no mail). If a merge
+> is already in flight, finish the verified cleanup the push committed to —
+> never start a NEW merge from a superseded session.
 
 **Config: integration_branch_refinery_enabled = {{integration_branch_refinery_enabled}}**
 **Config: target_branch = {{target_branch}}**
@@ -891,6 +998,11 @@ needs = ["loop-check"]
 description = """
 Summarize this patrol cycle.
 
+> **PANE-OWNER RE-CHECK (hq-wwh5):** run `gt pane-owner` before any `gt mq
+> post-merge` re-run below (missed-cleanup recovery = MR lifecycle mutation).
+> Exit 0/2 → proceed. Exit 1 → stand down per the pane-owner-check step
+> protocol (no post-merge re-runs, no patrol report, no handoff, no mail).
+
 **VERIFICATION**: Before generating summary, confirm for each merged branch:
 - [ ] `gt mq post-merge` completed verified cleanup
 - [ ] MERGED mail was sent to witness
@@ -924,6 +1036,12 @@ needs = ["generate-summary"]
 description = """
 **Config: integration_branch_refinery_enabled = {{integration_branch_refinery_enabled}}**
 **Config: integration_branch_auto_land = {{integration_branch_auto_land}}**
+
+> **PANE-OWNER RE-CHECK (hq-wwh5):** run `gt pane-owner` before `gt mq
+> integration land` and the bd create/update below (integration landing +
+> bead mutations). Exit 0/2 → proceed. Exit 1 → stand down per the
+> pane-owner-check step protocol (no lands, no bead mutations, no patrol
+> report, no handoff, no mail).
 
 Read the two config values above, then:
 
@@ -1109,7 +1227,21 @@ An idle session at 1.5 GB is worse than cycling and restarting at 200 MB.
 
 **Make a judgment call.** If multiple signals suggest you're getting heavy
 (high RSS, long session, substantial context consumed), hand off. If you're
-light and there's active work in the queue, continue."""
+light and there's active work in the queue, continue.
+
+  **PATROL PROBES (ga-z24 / hq-b3kr — zero-LLM, read-only, ~2s/cycle total):**
+  Run BOTH probes every cycle (town-plane wiring per Overseer GO D48):
+  ```bash
+  python3 /gt/game/refinery/rig/scripts/patrol_probes/dispatch_health.py
+  python3 /gt/game/refinery/rig/scripts/patrol_probes/store_health.py
+  ```
+  Handling (digest-collapse, COMMS-PROTOCOL P9): rc 0 -> one summary line in the
+  patrol log, nothing else. rc 1 -> ALERT: mail mayor/ the probe's named line
+  (DISPATCH-STALLED = park-latch/phantom-capacity class; STORE-SKEW = Dec-10
+  split-brain class). rc 127 -> probe broken: escalate (factory failure, not
+  town failure). Quiet-window gating honored (scheduler paused / live
+  /gt/scratch/window-lease.json -> DISPATCH-QUIET, no mail).
+  """
 
 [[steps]]
 id = "patrol-cleanup"
@@ -1117,6 +1249,11 @@ title = "End-of-cycle inbox hygiene"
 needs = ["context-check"]
 description = """
 Verify inbox hygiene before ending patrol cycle.
+
+> **PANE-OWNER RE-CHECK (hq-wwh5):** run `gt pane-owner` before the `bd close`
+> on orphaned MR beads below (step 3 — MR lifecycle). Exit 0/2 → proceed.
+> Exit 1 → stand down per the pane-owner-check step protocol (no MR closes,
+> no patrol report, no handoff, no mail).
 
 **Step 1: Check inbox state**
 ```bash
@@ -1171,6 +1308,13 @@ title = "Burn and respawn or loop"
 needs = ["patrol-cleanup"]
 description = """
 End of patrol cycle decision. Use the signals from context-check to decide.
+
+> **PANE-OWNER RE-CHECK (hq-wwh5):** run `gt pane-owner` before `gt patrol report`
+> and `gt handoff` below. `gt patrol report` closes the current patrol wisp and
+> creates the next one — a wisp-chain mutation that a superseded session must
+> NOT perform (it double-burns the chain the fresh generation owns). Exit 0/2 →
+> proceed. Exit 1 → stand down per the pane-owner-check step protocol: no
+> patrol report, no wisp ops, no handoff, no mail — just end the turn.
 
 **If you decide to continue patrolling:**
 

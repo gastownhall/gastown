@@ -28,6 +28,14 @@ RUN . /etc/os-release && \
       > /etc/apt/sources.list.d/git-core-ppa.sources
 
 # Install system dependencies
+#
+# Desktop build libs (hq-fu8q, ga-j1d gap): the game rig's desktop targets
+# (cargo --features desktop, bevy/winit) need the wayland/x11/xkbcommon/
+# xcursor/xi/xrandr/alsa/udev development packages, plus pkg-config — build
+# scripts such as wayland-sys invoke it to resolve them. They previously
+# existed only as container-level apt installs and did not survive container
+# recreation; baking them into the image makes the desktop build environment
+# durable.
 RUN apt-get update && apt-get install -y \
     build-essential \
     git \
@@ -41,6 +49,15 @@ RUN apt-get update && apt-get install -y \
     netcat-openbsd \
     tini \
     vim \
+    pkg-config \
+    libwayland-dev \
+    libx11-dev \
+    libxkbcommon-dev \
+    libxcursor-dev \
+    libxi-dev \
+    libxrandr-dev \
+    libasound2-dev \
+    libudev-dev \
     && GIT_PKG_VERSION="$(dpkg-query -W -f='${Version}' git)" \
     && echo "git package version: ${GIT_PKG_VERSION}" \
     && dpkg --compare-versions "${GIT_PKG_VERSION}" ge "${GIT_MIN_VERSION}" \

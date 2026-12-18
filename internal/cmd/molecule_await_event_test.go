@@ -302,7 +302,7 @@ func TestWaitForEventFilesPolling(t *testing.T) {
 	}()
 
 	start := time.Now()
-	result, err := waitForEventFiles(ctx, dir, 0)
+	result, err := waitForEventFiles(ctx, dir, 0, awaitRecipientFilter{})
 	elapsed := time.Since(start)
 
 	if err != nil {
@@ -332,7 +332,7 @@ func TestWaitForEventFilesWithPending(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	result, err := waitForEventFiles(ctx, dir, 0)
+	result, err := waitForEventFiles(ctx, dir, 0, awaitRecipientFilter{})
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -351,7 +351,7 @@ func TestWaitForEventFilesTimeout(t *testing.T) {
 	ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(-1*time.Second))
 	defer cancel()
 
-	result, err := waitForEventFiles(ctx, dir, 0)
+	result, err := waitForEventFiles(ctx, dir, 0, awaitRecipientFilter{})
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -364,7 +364,7 @@ func TestWaitForEventFilesNoDeadline(t *testing.T) {
 	// With a context that has no deadline, should return timeout immediately.
 	dir := t.TempDir()
 
-	result, err := waitForEventFiles(context.Background(), dir, 0)
+	result, err := waitForEventFiles(context.Background(), dir, 0, awaitRecipientFilter{})
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -384,7 +384,7 @@ func TestWaitForEventFilesTimeoutWithPolling(t *testing.T) {
 	defer cancel()
 
 	start := time.Now()
-	result, err := waitForEventFiles(ctx, dir, 0)
+	result, err := waitForEventFiles(ctx, dir, 0, awaitRecipientFilter{})
 	elapsed := time.Since(start)
 
 	if err != nil {
@@ -436,7 +436,7 @@ func TestWaitForEventFilesContextYield(t *testing.T) {
 	yieldAfter := 600 * time.Millisecond
 
 	start := time.Now()
-	result, err := waitForEventFiles(ctx, dir, yieldAfter)
+	result, err := waitForEventFiles(ctx, dir, yieldAfter, awaitRecipientFilter{})
 	elapsed := time.Since(start)
 
 	if err != nil {
@@ -469,7 +469,7 @@ func TestWaitForEventFilesContextYieldEventWins(t *testing.T) {
 		os.WriteFile(filepath.Join(dir, "early.event"), []byte(`{"type":"MERGE_READY"}`), 0644)
 	}()
 
-	result, err := waitForEventFiles(ctx, dir, yieldAfter)
+	result, err := waitForEventFiles(ctx, dir, yieldAfter, awaitRecipientFilter{})
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -492,7 +492,7 @@ func TestWaitForEventFilesContextYieldTimeoutWins(t *testing.T) {
 
 	yieldAfter := 5 * time.Second
 
-	result, err := waitForEventFiles(ctx, dir, yieldAfter)
+	result, err := waitForEventFiles(ctx, dir, yieldAfter, awaitRecipientFilter{})
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -511,7 +511,7 @@ func TestWaitForEventFilesNoContextYieldWhenZero(t *testing.T) {
 	defer cancel()
 
 	start := time.Now()
-	result, err := waitForEventFiles(ctx, dir, 0) // zero = no yield
+	result, err := waitForEventFiles(ctx, dir, 0, awaitRecipientFilter{}) // zero = no yield
 	elapsed := time.Since(start)
 
 	if err != nil {
@@ -612,6 +612,8 @@ esac
 	oldAgentBead := awaitEventAgentBead
 	oldCleanup := awaitEventCleanup
 	oldContextCheck := awaitEventContextCheckInterval
+	oldRecipient := awaitEventRecipient
+	oldRecipientOnly := awaitEventRecipientOnly
 	oldJSON := moleculeJSON
 	t.Cleanup(func() {
 		awaitEventChannel = oldChannel
@@ -623,6 +625,8 @@ esac
 		awaitEventAgentBead = oldAgentBead
 		awaitEventCleanup = oldCleanup
 		awaitEventContextCheckInterval = oldContextCheck
+		awaitEventRecipient = oldRecipient
+		awaitEventRecipientOnly = oldRecipientOnly
 		moleculeJSON = oldJSON
 	})
 
@@ -635,6 +639,8 @@ esac
 	awaitEventAgentBead = "gt-agent"
 	awaitEventCleanup = false
 	awaitEventContextCheckInterval = contextCheck
+	awaitEventRecipient = ""
+	awaitEventRecipientOnly = false
 	moleculeJSON = false
 
 	if err := runMoleculeAwaitEvent(nil, nil); err != nil {
@@ -703,5 +709,233 @@ func TestEventFileStruct(t *testing.T) {
 	}
 	if parsed["type"] != "MQ_SUBMIT" {
 		t.Errorf("type = %v, want MQ_SUBMIT", parsed["type"])
+	}
+}
+
+// --- Recipient routing (hq-drek) ---
+
+const (
+	testChannelBroadcast = `{"type":"MERGE_READY","channel":"refinery"}`
+	testChannelToSelf    = `{"type":"MERGE_READY","channel":"refinery","recipient":"ga-refinery"}`
+	testChannelToOther   = `{"type":"MERGE_READY","channel":"refinery","recipient":"hq-deacon"}`
+	testChannelMalformed = `this is not json`
+)
+
+func TestFilterEventsByRecipient(t *testing.T) {
+	mkEvents := func(contents ...string) []EventFile {
+		out := make([]EventFile, 0, len(contents))
+		for _, c := range contents {
+			out = append(out, EventFile{Path: "/tmp/x.event", Content: json.RawMessage(c)})
+		}
+		return out
+	}
+
+	tests := []struct {
+		name        string
+		filter      awaitRecipientFilter
+		events      []EventFile
+		wantMatched int
+		wantSkipped int
+	}{
+		{name: "legacy: everything wakes", filter: awaitRecipientFilter{},
+			events:      mkEvents(testChannelBroadcast, testChannelToSelf, testChannelToOther, testChannelMalformed),
+			wantMatched: 4, wantSkipped: 0},
+		{name: "inclusive: broadcast wakes", filter: awaitRecipientFilter{recipient: "ga-refinery"},
+			events: mkEvents(testChannelBroadcast), wantMatched: 1, wantSkipped: 0},
+		{name: "inclusive: addressed to self wakes", filter: awaitRecipientFilter{recipient: "ga-refinery"},
+			events: mkEvents(testChannelToSelf), wantMatched: 1, wantSkipped: 0},
+		{name: "inclusive: addressed to other skipped", filter: awaitRecipientFilter{recipient: "ga-refinery"},
+			events: mkEvents(testChannelToOther), wantMatched: 0, wantSkipped: 1},
+		{name: "inclusive: malformed fails open", filter: awaitRecipientFilter{recipient: "ga-refinery"},
+			events: mkEvents(testChannelMalformed), wantMatched: 1, wantSkipped: 0},
+		{name: "inclusive: mixed partitions", filter: awaitRecipientFilter{recipient: "ga-refinery"},
+			events:      mkEvents(testChannelBroadcast, testChannelToSelf, testChannelToOther),
+			wantMatched: 2, wantSkipped: 1},
+		{name: "strict: broadcast ignored", filter: awaitRecipientFilter{recipient: "ga-refinery", recipientOnly: true},
+			events: mkEvents(testChannelBroadcast), wantMatched: 0, wantSkipped: 1},
+		{name: "strict: addressed to self wakes", filter: awaitRecipientFilter{recipient: "ga-refinery", recipientOnly: true},
+			events: mkEvents(testChannelToSelf), wantMatched: 1, wantSkipped: 0},
+		{name: "strict: addressed to other ignored", filter: awaitRecipientFilter{recipient: "ga-refinery", recipientOnly: true},
+			events: mkEvents(testChannelToOther), wantMatched: 0, wantSkipped: 1},
+		{name: "strict: malformed fails open", filter: awaitRecipientFilter{recipient: "ga-refinery", recipientOnly: true},
+			events: mkEvents(testChannelMalformed), wantMatched: 1, wantSkipped: 0},
+		{name: "inclusive: case-insensitive match", filter: awaitRecipientFilter{recipient: "GA-Refinery"},
+			events: mkEvents(testChannelToSelf), wantMatched: 1, wantSkipped: 0},
+		{name: "empty input", filter: awaitRecipientFilter{recipient: "ga-refinery", recipientOnly: true},
+			events: nil, wantMatched: 0, wantSkipped: 0},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			matched, skipped := filterEventsByRecipient(tt.events, tt.filter)
+			if len(matched) != tt.wantMatched {
+				t.Errorf("matched = %d, want %d", len(matched), tt.wantMatched)
+			}
+			if skipped != tt.wantSkipped {
+				t.Errorf("skipped = %d, want %d", skipped, tt.wantSkipped)
+			}
+		})
+	}
+}
+
+func TestWaitForEventFilesStrictIgnoresOtherAddressed(t *testing.T) {
+	// A strict waiter must NOT wake on events addressed to another session,
+	// and must report them as skipped (they stay in the directory).
+	dir := t.TempDir()
+	content := `{"type":"MERGE_READY","channel":"refinery","recipient":"hq-deacon"}`
+	if err := os.WriteFile(filepath.Join(dir, "other.event"), []byte(content), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel()
+
+	filter := awaitRecipientFilter{recipient: "ga-refinery", recipientOnly: true}
+	result, err := waitForEventFiles(ctx, dir, 0, filter)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if result.Reason != "timeout" {
+		t.Errorf("expected timeout (event addressed elsewhere), got %q", result.Reason)
+	}
+	if result.SkippedEvents != 1 {
+		t.Errorf("SkippedEvents = %d, want 1", result.SkippedEvents)
+	}
+	// The file must still be on disk (not consumed by a non-recipient).
+	if _, err := os.Stat(filepath.Join(dir, "other.event")); err != nil {
+		t.Errorf("other-addressed event file was removed: %v", err)
+	}
+}
+
+func TestWaitForEventFilesStrictWakesOnOwnAddressed(t *testing.T) {
+	dir := t.TempDir()
+	content := `{"type":"MERGE_READY","channel":"refinery","recipient":"ga-refinery"}`
+	if err := os.WriteFile(filepath.Join(dir, "mine.event"), []byte(content), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	filter := awaitRecipientFilter{recipient: "ga-refinery", recipientOnly: true}
+	result, err := waitForEventFiles(ctx, dir, 0, filter)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if result.Reason != "event" {
+		t.Fatalf("expected event, got %q", result.Reason)
+	}
+	if len(result.Events) != 1 {
+		t.Errorf("expected 1 event, got %d", len(result.Events))
+	}
+}
+
+func TestWaitForEventFilesInclusiveMixed(t *testing.T) {
+	// Inclusive mode wakes on the broadcast, skips the other-addressed file.
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "001-other.event"),
+		[]byte(`{"type":"MQ_SUBMIT","channel":"refinery","recipient":"hq-deacon"}`), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "002-broadcast.event"),
+		[]byte(`{"type":"PATROL_WAKE","channel":"refinery"}`), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	filter := awaitRecipientFilter{recipient: "ga-refinery"}
+	result, err := waitForEventFiles(ctx, dir, 0, filter)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if result.Reason != "event" {
+		t.Fatalf("expected event, got %q", result.Reason)
+	}
+	if len(result.Events) != 1 {
+		t.Errorf("expected 1 matched event, got %d", len(result.Events))
+	}
+	if result.SkippedEvents != 1 {
+		t.Errorf("SkippedEvents = %d, want 1", result.SkippedEvents)
+	}
+	// The other-addressed file stays for its recipient.
+	if _, err := os.Stat(filepath.Join(dir, "001-other.event")); err != nil {
+		t.Errorf("other-addressed event file was removed: %v", err)
+	}
+}
+
+func TestRunMoleculeAwaitEventRecipientValidation(t *testing.T) {
+	// Strict mode without an identity must fail at startup with the
+	// await-signal error contract, before any I/O.
+	root := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(root, "mayor"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "mayor", "town.json"), []byte(`{"name":"test"}`), 0644); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(root)
+	t.Setenv("GT_SESSION", "")
+
+	oldChannel := awaitEventChannel
+	oldTimeout := awaitEventTimeout
+	oldQuiet := awaitEventQuiet
+	oldRecipient := awaitEventRecipient
+	oldRecipientOnly := awaitEventRecipientOnly
+	oldAgentBead := awaitEventAgentBead
+	oldCleanup := awaitEventCleanup
+	oldContextCheck := awaitEventContextCheckInterval
+	oldBackoffBase := awaitEventBackoffBase
+	oldBackoffMax := awaitEventBackoffMax
+	oldJSON := moleculeJSON
+	t.Cleanup(func() {
+		awaitEventChannel = oldChannel
+		awaitEventTimeout = oldTimeout
+		awaitEventQuiet = oldQuiet
+		awaitEventRecipient = oldRecipient
+		awaitEventRecipientOnly = oldRecipientOnly
+		awaitEventAgentBead = oldAgentBead
+		awaitEventCleanup = oldCleanup
+		awaitEventContextCheckInterval = oldContextCheck
+		awaitEventBackoffBase = oldBackoffBase
+		awaitEventBackoffMax = oldBackoffMax
+		moleculeJSON = oldJSON
+	})
+
+	awaitEventChannel = "test"
+	awaitEventTimeout = "1ms"
+	awaitEventQuiet = true
+	awaitEventAgentBead = ""
+	awaitEventCleanup = false
+	awaitEventContextCheckInterval = ""
+	awaitEventBackoffBase = ""
+	awaitEventBackoffMax = ""
+	moleculeJSON = false
+
+	// Strict without identity -> startup refusal.
+	awaitEventRecipient = ""
+	awaitEventRecipientOnly = true
+	err := runMoleculeAwaitEvent(nil, nil)
+	if err == nil {
+		t.Fatal("expected error for --recipient-only without identity, got nil")
+	}
+	if !strings.Contains(err.Error(), "requires a recipient identity") {
+		t.Errorf("error = %v, want 'requires a recipient identity' contract", err)
+	}
+
+	// Strict WITH explicit identity -> validation passes (wait runs to its
+	// 1ms timeout and returns nil).
+	awaitEventRecipient = "ga-refinery"
+	if err := runMoleculeAwaitEvent(nil, nil); err != nil {
+		t.Errorf("strict with explicit recipient should validate and run: %v", err)
+	}
+
+	// Inclusive with identity from GT_SESSION -> validation passes.
+	awaitEventRecipient = ""
+	awaitEventRecipientOnly = false
+	t.Setenv("GT_SESSION", "hq-dog-alpha")
+	if err := runMoleculeAwaitEvent(nil, nil); err != nil {
+		t.Errorf("inclusive with GT_SESSION identity should validate and run: %v", err)
 	}
 }

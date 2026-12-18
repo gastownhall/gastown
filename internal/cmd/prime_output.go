@@ -858,6 +858,7 @@ func outputDeaconPausedMessage(state *deacon.PauseState) {
 	fmt.Println("- Run heartbeats")
 	fmt.Println("- Check agent health")
 	fmt.Println("- Take any autonomous actions")
+	fmt.Println("- Run `" + cli.Name() + " deacon resume` (human-only; the CLI refuses agent callers — never auto-resume)")
 	fmt.Println()
 	fmt.Println("You may respond to direct human questions.")
 }
