@@ -1967,7 +1967,68 @@ func (t *Tmux) AcceptStartupDialogs(session string) error {
 	if err := t.AcceptBypassPermissionsWarning(session); err != nil {
 		return fmt.Errorf("bypass permissions warning: %w", err)
 	}
+	if err := t.AcceptProjectMCPServerDialog(session); err != nil {
+		return fmt.Errorf("project MCP server dialog: %w", err)
+	}
 	return nil
+}
+
+// AcceptProjectMCPServerDialog dismisses Claude Code's "New MCP server found
+// in this project" prompt by confirming its pre-selected "Continue without
+// using this MCP server" option. It never enables a server; if another option
+// is pre-selected it sends nothing and CheckStartupBlocked reports the prompt.
+func (t *Tmux) AcceptProjectMCPServerDialog(session string) error {
+	deadline := time.Now().Add(constants.DialogPollTimeout)
+	for time.Now().Before(deadline) {
+		content, err := t.CapturePane(session, 30)
+		if err != nil {
+			time.Sleep(constants.DialogPollInterval)
+			continue
+		}
+		if containsProjectMCPServerListDialog(content) {
+			if _, err := t.run("send-keys", "-t", session, "Escape"); err != nil {
+				return err
+			}
+			time.Sleep(500 * time.Millisecond)
+			return nil
+		}
+		if containsProjectMCPServerDialog(content) {
+			if projectMCPServerDialogDeclinePreselected(content) {
+				if _, err := t.run("send-keys", "-t", session, "Enter"); err != nil {
+					return err
+				}
+				time.Sleep(500 * time.Millisecond)
+			}
+			return nil
+		}
+		if containsPromptIndicator(content) {
+			return nil
+		}
+		time.Sleep(constants.DialogPollInterval)
+	}
+	return nil
+}
+
+func containsProjectMCPServerDialog(content string) bool {
+	return strings.Contains(content, "New MCP server found in this project") ||
+		containsProjectMCPServerListDialog(content)
+}
+
+// containsProjectMCPServerListDialog matches the multi-server variant, whose
+// checkboxes start ticked; Escape rejects them all.
+func containsProjectMCPServerListDialog(content string) bool {
+	return strings.Contains(content, "new MCP servers found in this project") &&
+		strings.Contains(content, "Esc to reject all")
+}
+
+func projectMCPServerDialogDeclinePreselected(content string) bool {
+	for _, line := range strings.Split(content, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "❯") && strings.Contains(trimmed, "Continue without using this MCP server") {
+			return true
+		}
+	}
+	return false
 }
 
 // CheckStartupBlocked fails fast when a known interactive startup modal is
@@ -2014,9 +2075,12 @@ func (t *Tmux) AcceptWorkspaceTrustDialog(session string) error {
 		// Codex trust screens include a leading ">" banner line, so prompt
 		// detection alone would exit too early.
 		if containsWorkspaceTrustDialog(content) {
-			// Dialog found — accept it (option 1 is pre-selected, just press Enter)
-			if _, err := t.run("send-keys", "-t", session, "Enter"); err != nil {
-				return err
+			// Dialog found — move to the trusting option if needed, then confirm.
+			for _, key := range workspaceTrustDialogKeys(content) {
+				if _, err := t.run("send-keys", "-t", session, key); err != nil {
+					return err
+				}
+				time.Sleep(100 * time.Millisecond)
 			}
 			// Wait for dialog to dismiss before proceeding
 			time.Sleep(500 * time.Millisecond)
@@ -2038,9 +2102,23 @@ func (t *Tmux) AcceptWorkspaceTrustDialog(session string) error {
 }
 
 func containsWorkspaceTrustDialog(content string) bool {
-	return strings.Contains(content, "trust this folder") ||
+	lower := strings.ToLower(content)
+	return strings.Contains(lower, "trust this folder") ||
 		strings.Contains(content, "Quick safety check") ||
 		strings.Contains(content, "Do you trust the contents of this directory?")
+}
+
+// workspaceTrustDialogKeys returns the keys that accept a visible workspace
+// trust dialog. Claude Code 2.1.3xx pre-selects "No, exit", so Enter alone
+// would quit the agent; move down to "Yes, I trust this folder" first.
+func workspaceTrustDialogKeys(content string) []string {
+	for _, line := range strings.Split(content, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "❯") && strings.Contains(trimmed, "No, exit") {
+			return []string{"Down", "Enter"}
+		}
+	}
+	return []string{"Enter"}
 }
 
 func containsBlockingStartupDialog(content string) (string, bool) {
@@ -2055,6 +2133,9 @@ func containsBlockingStartupDialog(content string) (string, bool) {
 	}
 	if strings.Contains(content, "Bypass Permissions mode") {
 		return "bypass permissions prompt", true
+	}
+	if containsProjectMCPServerDialog(content) {
+		return "project MCP server prompt", true
 	}
 	return "", false
 }
@@ -2077,6 +2158,8 @@ func lastStartupBlockerLine(content string) int {
 		"Quick safety check",
 		"Do you trust the contents of this directory?",
 		"Bypass Permissions mode",
+		"New MCP server found in this project",
+		"new MCP servers found in this project",
 	}
 	last := -1
 	for i, line := range strings.Split(content, "\n") {

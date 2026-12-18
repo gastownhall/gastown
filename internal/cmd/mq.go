@@ -198,6 +198,7 @@ type mqPostMergeGit interface {
 	VerifyPushedCommitReachableFromPushTarget(remote, branch, commit string) error
 	PushRemoteBranchTip(remote, branch string) (string, error)
 	HasOpenPullRequest(ref git.PullRequestRef) bool
+	LookupPullRequest(ref git.PullRequestRef) (*git.PullRequestInfo, error)
 	Rev(ref string) (string, error)
 	DeleteRemoteBranchIfAt(remote, branch, expectedHash string) error
 	DeleteBranch(branch string, force bool) error
@@ -614,6 +615,12 @@ func verifyMQPostMergeProof(rigGit mqPostMergeGit, mr *refinery.MergeRequest) er
 		return fmt.Errorf("merge proof failed for MR %s: missing submitted commit_sha", mr.ID)
 	}
 	if err := rigGit.VerifyPushedCommitReachableFromPushTarget("origin", target, commit); err != nil {
+		// A squash or rebase merge rewrites the head, so ancestry cannot prove it.
+		// A merged PR for this exact branch head is the forge's own proof.
+		if pr, prErr := rigGit.LookupPullRequest(git.PullRequestRef{Branch: strings.TrimSpace(mr.Branch), HeadSHA: commit}); prErr == nil &&
+			pr.Merged() && strings.EqualFold(strings.TrimSpace(pr.HeadSHA), commit) {
+			return nil
+		}
 		return fmt.Errorf("merge proof failed for MR %s: target %s does not contain submitted head %s: %w", mr.ID, target, commit, err)
 	}
 	return nil

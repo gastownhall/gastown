@@ -337,6 +337,15 @@ func AgentEnv(cfg AgentEnvConfig) map[string]string {
 		env["BEADS_DOLT_SERVER_HOST"] = host
 	}
 
+	// A rig whose project Beads live on an external Dolt server must resolve
+	// endpoints from metadata: the rig's for project beads, the town's for HQ.
+	// Endpoint env vars would override both with the town server.
+	if cfg.Rig != "" && cfg.TownRoot != "" && rigBeadsOnExternalServer(cfg.TownRoot, cfg.Rig) {
+		for _, key := range []string{"GT_DOLT_HOST", "GT_DOLT_PORT", "BEADS_DOLT_SERVER_HOST", "BEADS_DOLT_SERVER_PORT", "BEADS_DOLT_PORT"} {
+			env[key] = ""
+		}
+	}
+
 	// Pass through cloud API credentials and provider configuration from the parent shell.
 	// Only variables explicitly listed here are forwarded; all others are blocked for isolation.
 	for _, key := range []string{
@@ -883,4 +892,30 @@ func ClaudeConfigDir() (string, error) {
 		return "", err
 	}
 	return filepath.Join(home, ".claude"), nil
+}
+
+// rigBeadsOnExternalServer reports whether a rig's Beads metadata names a Dolt
+// server other than the town's own, such as a shared team database.
+func rigBeadsOnExternalServer(townRoot, rig string) bool {
+	rigPath := filepath.Join(townRoot, rig)
+	beadsDir := filepath.Join(rigPath, ".beads")
+	if data, err := os.ReadFile(filepath.Join(beadsDir, "redirect")); err == nil {
+		beadsDir = filepath.Join(rigPath, strings.TrimSpace(string(data)))
+	}
+	data, err := os.ReadFile(filepath.Join(beadsDir, "metadata.json"))
+	if err != nil {
+		return false
+	}
+	var meta struct {
+		Host string `json:"dolt_server_host"`
+	}
+	if json.Unmarshal(data, &meta) != nil {
+		return false
+	}
+	switch host := strings.TrimSpace(meta.Host); host {
+	case "", "127.0.0.1", "localhost", "::1":
+		return false
+	default:
+		return host != ResolveDoltHost(townRoot)
+	}
 }
