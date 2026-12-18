@@ -3,7 +3,7 @@
 **Multi-agent orchestration system for Claude Code, GitHub Copilot, and other AI agents with persistent work tracking**
 
 > [!TIP]
-> **Gas Town now lives on as part of [Gas City](https://github.com/gastownhall/gascity).**
+> **For the best experience, we recommend running Gas Town as part of [Gas City](https://github.com/gastownhall/gascity).**
 >
 > Everything you use in Gas Town, including the mayor, rig workers, patrols and the dog pool, comes in Gas City's **Gastown pack**. It's the same workflow, and Gas City adds:
 >
