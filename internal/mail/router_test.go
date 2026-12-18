@@ -1656,6 +1656,45 @@ func TestValidateRecipientFilesystemFallbackWithRouteErrors(t *testing.T) {
 	}
 }
 
+func TestValidateRecipientWorkspaceSkipsBeadQueries(t *testing.T) {
+	tmpDir := t.TempDir()
+	for _, subpath := range []string{".beads", "mayor", "rig1/.beads", "rig1/crew/ann"} {
+		if err := os.MkdirAll(filepath.Join(tmpDir, subpath), 0755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(tmpDir, "mayor", "town.json"), []byte("{}"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	routes := []byte("{\"prefix\":\"r1-\",\"path\":\"rig1\"}\n")
+	if err := os.WriteFile(filepath.Join(tmpDir, ".beads", "routes.jsonl"), routes, 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	binDir := t.TempDir()
+	callLog := filepath.Join(binDir, "calls")
+	script := "#!/bin/sh\necho \"$*\" >> " + callLog + "\necho '[]'\n"
+	if err := os.WriteFile(filepath.Join(binDir, "bd"), []byte(script), 0755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	r := NewRouterWithTownRoot(tmpDir, tmpDir)
+	if err := r.validateRecipient("rig1/ann"); err != nil {
+		t.Fatalf("validateRecipient: %v", err)
+	}
+	if calls, err := os.ReadFile(callLog); err == nil {
+		t.Errorf("recipient with a workspace ran bd:\n%s", calls)
+	}
+
+	if err := r.validateRecipient("rig1/nobody"); err == nil {
+		t.Fatal("validateRecipient(rig1/nobody) expected error")
+	}
+	if _, err := os.ReadFile(callLog); err != nil {
+		t.Error("unknown recipient should still be looked up in beads, but bd never ran")
+	}
+}
+
 // requireNotifyTestSocket returns a per-test tmux socket and skips if tmux
 // is unavailable. The socket server is killed on test cleanup.
 func requireNotifyTestSocket(t *testing.T) string {
