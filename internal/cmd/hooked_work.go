@@ -38,13 +38,52 @@ func listBeadsAcrossTables(b *beads.Beads, opts beads.ListOptions) ([]*beads.Iss
 	return merged, nil
 }
 
-func listAssignedActiveWork(b *beads.Beads, assignee string) ([]*beads.Issue, error) {
-	for _, status := range activeWorkStatuses() {
+// assigneeAliases returns every spelling under which work may be assigned to
+// an agent. Town-level roles are written both with and without the trailing
+// slash: hook and sling use the canonical address ("deacon/"), while patrol
+// wisps are assigned to the bare role name ("deacon"). Looking up only one
+// spelling hides the other half of the agent's work.
+func assigneeAliases(assignee string) []string {
+	switch assignee {
+	case "mayor", "mayor/":
+		return []string{assignee, alternateTownAssignee(assignee)}
+	case "deacon", "deacon/":
+		return []string{assignee, alternateTownAssignee(assignee)}
+	}
+	return []string{assignee}
+}
+
+func alternateTownAssignee(assignee string) string {
+	if strings.HasSuffix(assignee, "/") {
+		return strings.TrimSuffix(assignee, "/")
+	}
+	return assignee + "/"
+}
+
+// listAssignedForStatus lists beads in one status across every assignee alias.
+func listAssignedForStatus(b *beads.Beads, assignee, status string) ([]*beads.Issue, error) {
+	aliases := assigneeAliases(assignee)
+	var found []*beads.Issue
+	for _, alias := range aliases {
 		beadsForStatus, err := listBeadsAcrossTables(b, beads.ListOptions{
 			Status:   status,
-			Assignee: assignee,
+			Assignee: alias,
 			Priority: -1,
 		})
+		if err != nil {
+			return nil, err
+		}
+		found = append(found, beadsForStatus...)
+	}
+	if len(aliases) > 1 {
+		return mergeBeadLists(found, nil), nil
+	}
+	return found, nil
+}
+
+func listAssignedActiveWork(b *beads.Beads, assignee string) ([]*beads.Issue, error) {
+	for _, status := range activeWorkStatuses() {
+		beadsForStatus, err := listAssignedForStatus(b, assignee, status)
 		if err != nil {
 			return nil, err
 		}
@@ -58,11 +97,7 @@ func listAssignedActiveWork(b *beads.Beads, assignee string) ([]*beads.Issue, er
 func listAssignedActiveWorkAcrossStatuses(b *beads.Beads, assignee string) ([]*beads.Issue, error) {
 	var assigned []*beads.Issue
 	for _, status := range activeWorkStatuses() {
-		beadsForStatus, err := listBeadsAcrossTables(b, beads.ListOptions{
-			Status:   status,
-			Assignee: assignee,
-			Priority: -1,
-		})
+		beadsForStatus, err := listAssignedForStatus(b, assignee, status)
 		if err != nil {
 			return nil, err
 		}
