@@ -352,6 +352,16 @@ func outputUnknownContext(ctx RoleContext) {
 	fmt.Println()
 	if ctx.Rig != "" {
 		fmt.Printf("You appear to be in rig: %s\n\n", style.Bold.Render(ctx.Rig))
+
+		// Role detection also treats ordinary town subdirectories as possible rigs.
+		mayorRig := filepath.Join(ctx.WorkDir, "mayor", "rig")
+		if ctx.WorkDir == filepath.Join(ctx.TownRoot, ctx.Rig) &&
+			!pathExists(filepath.Join(ctx.WorkDir, ".git")) &&
+			pathExists(filepath.Join(ctx.TownRoot, ".git")) &&
+			pathExists(filepath.Join(mayorRig, ".git")) {
+			fmt.Println("Git commands here can target the town HQ repository. Check with `git rev-parse --show-toplevel`.")
+			fmt.Printf("For this rig's code, use `%s`.\n\n", mayorRig)
+		}
 	}
 	fmt.Println("Navigate to a specific agent directory:")
 	fmt.Println("- `<rig>/polecats/<name>/` - Polecat role")

@@ -181,6 +181,41 @@ func TestOutputRoleDirectives(t *testing.T) {
 	})
 }
 
+func TestOutputUnknownContextRigGit(t *testing.T) {
+	t.Setenv(EnvGTRole, "")
+	town := t.TempDir()
+	rig := filepath.Join(town, "acme")
+	clone := filepath.Join(rig, "mayor", "rig")
+	notes := filepath.Join(town, "notes")
+	scratch := filepath.Join(rig, "scratch")
+	for _, dir := range []string{filepath.Join(town, ".git"), filepath.Join(clone, ".git"), notes, scratch} {
+		if err := os.MkdirAll(dir, 0755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	for _, cwd := range []string{rig, town, notes, scratch, clone} {
+		ctx, err := GetRoleWithContext(cwd, town)
+		if err != nil {
+			t.Fatal(err)
+		}
+		out := captureStdout(t, func() {
+			if _, err := outputPrimeContext(ctx); err != nil {
+				t.Error(err)
+			}
+		})
+		if cwd == rig {
+			for _, want := range []string{"town HQ", clone, "git rev-parse --show-toplevel"} {
+				if !strings.Contains(out, want) {
+					t.Errorf("rig root missing %q:\n%s", want, out)
+				}
+			}
+		} else if strings.Contains(out, "git rev-parse --show-toplevel") {
+			t.Errorf("unexpected rig root guidance in %s", cwd)
+		}
+	}
+}
+
 func TestOutputCommandQuickReferenceBootBlocksRawTmux(t *testing.T) {
 	output := captureStdout(t, func() {
 		outputCommandQuickReference(RoleContext{Role: RoleBoot})
