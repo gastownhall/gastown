@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/spf13/cobra"
+	"github.com/steveyegge/gastown/internal/atomicfile"
 	"github.com/steveyegge/gastown/internal/beads"
 	"github.com/steveyegge/gastown/internal/config"
 	"github.com/steveyegge/gastown/internal/crew"
@@ -66,6 +67,7 @@ This creates a rig container with:
   - polecats/             Worker directory (empty)
 
 The command also:
+  - Detects test, lint and build commands for new rigs without existing settings
   - Seeds patrol molecules (Deacon, Witness, Refinery)
   - Creates ~/gt/plugins/ (town-level) if it doesn't exist
   - Creates <rig>/plugins/ (rig-level)
@@ -2551,21 +2553,37 @@ func autoAssignNamepoolTheme(townRoot, rigName string, mgr *rig.Manager) {
 		fmt.Printf("  %s Could not create settings directory: %v\n", style.Warning.Render("!"), err)
 		return
 	}
-	rigSettings, err := config.LoadRigSettings(settingsPath)
-	if err != nil {
-		rigSettings = &config.RigSettings{
-			Type:    "rig-settings",
-			Version: 1,
+	// Keep sparse merge_queue settings intact. A RigSettings round trip
+	// would fill in unrelated zero-valued policies alongside detected commands.
+	settings := map[string]any{"type": "rig-settings", "version": config.CurrentRigSettingsVersion}
+	mode := os.FileMode(0644)
+	if info, err := os.Lstat(settingsPath); err == nil {
+		if !info.Mode().IsRegular() {
+			return
 		}
-	}
-	// Only set namepool theme if not already configured
-	if rigSettings.Namepool != nil && rigSettings.Namepool.Style != "" {
+		mode = info.Mode().Perm()
+		data, err := os.ReadFile(settingsPath)
+		if err != nil {
+			fmt.Printf("  %s Could not read rig settings: %v\n", style.Warning.Render("!"), err)
+			return
+		}
+		var existing map[string]json.RawMessage
+		if err := json.Unmarshal(data, &existing); err != nil {
+			fmt.Printf("  %s Could not parse rig settings: %v\n", style.Warning.Render("!"), err)
+			return
+		}
+		if _, ok := existing["namepool"]; ok {
+			return
+		}
+		for key, value := range existing {
+			settings[key] = value
+		}
+	} else if !os.IsNotExist(err) {
+		fmt.Printf("  %s Could not read rig settings: %v\n", style.Warning.Render("!"), err)
 		return
 	}
-	rigSettings.Namepool = &config.NamepoolConfig{
-		Style: chosenTheme,
-	}
-	if err := config.SaveRigSettings(settingsPath, rigSettings); err != nil {
+	settings["namepool"] = config.NamepoolConfig{Style: chosenTheme}
+	if err := atomicfile.WriteJSONWithPerm(settingsPath, settings, mode); err != nil {
 		fmt.Printf("  %s Could not save namepool theme: %v\n", style.Warning.Render("!"), err)
 	} else {
 		fmt.Printf("  Namepool theme: %s (auto-assigned for cross-rig uniqueness)\n", chosenTheme)

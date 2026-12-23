@@ -2,10 +2,12 @@ package cmd
 
 import (
 	"bytes"
+	"cmp"
 	"encoding/json"
 	"fmt"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 
 	"github.com/steveyegge/gastown/internal/beads"
@@ -443,61 +445,67 @@ func buildRefineryPatrolVars(ctx RoleContext) []string {
 	vars = append(vars, fmt.Sprintf("rig=%s", ctx.Rig))
 	vars = append(vars, fmt.Sprintf("target_branch=%s", defaultBranch))
 
-	// MQ-specific vars: try settings/config.json first (legacy format), then
-	// fall back to the layered rig config (bead labels / wisp layer).
-	settingsPath := filepath.Join(rigPath, "settings", "config.json")
-	settings, sErr := config.LoadRigSettings(settingsPath)
-	if sErr == nil && settings != nil && settings.MergeQueue != nil {
-		mq := settings.MergeQueue
-		vars = append(vars, fmt.Sprintf("integration_branch_refinery_enabled=%t", mq.IsRefineryIntegrationEnabled()))
-		vars = append(vars, fmt.Sprintf("integration_branch_auto_land=%t", mq.IsIntegrationBranchAutoLandEnabled()))
-		vars = append(vars, fmt.Sprintf("run_tests=%t", mq.IsRunTestsEnabled()))
-		if mq.SetupCommand != "" {
-			vars = append(vars, fmt.Sprintf("setup_command=%s", mq.SetupCommand))
-		}
-		if mq.TypecheckCommand != "" {
-			vars = append(vars, fmt.Sprintf("typecheck_command=%s", mq.TypecheckCommand))
-		}
-		if mq.LintCommand != "" {
-			vars = append(vars, fmt.Sprintf("lint_command=%s", mq.LintCommand))
-		}
-		if mq.TestCommand != "" {
-			vars = append(vars, fmt.Sprintf("test_command=%s", mq.TestCommand))
-		}
-		if mq.BuildCommand != "" {
-			vars = append(vars, fmt.Sprintf("build_command=%s", mq.BuildCommand))
-		}
-		vars = append(vars, fmt.Sprintf("delete_merged_branches=%t", mq.IsDeleteMergedBranchesEnabled()))
-		vars = append(vars, fmt.Sprintf("judgment_enabled=%t", mq.IsJudgmentEnabled()))
-		vars = append(vars, fmt.Sprintf("review_depth=%s", mq.GetReviewDepth()))
-		if mq.MergeStrategy != "" {
-			vars = append(vars, fmt.Sprintf("merge_strategy=%s", mq.MergeStrategy))
-		}
-		vars = append(vars, fmt.Sprintf("require_review=%t", mq.IsRequireReviewEnabled()))
-		return vars
+	// Existing local queues are authoritative, including their implicit defaults.
+	// Only a queue seeded by rig add can inherit global settings like a bare rig.
+	var mq config.MergeQueueConfig
+	var detected map[string]string
+	localOnly := false
+	if settings, err := config.LoadRigSettings(config.RigSettingsPath(rigPath)); err == nil && settings.MergeQueue != nil {
+		mq = *settings.MergeQueue
+		detected = settings.DetectedCommands
+		localOnly = len(detected) == 0
 	}
 
-	// Fallback: read command vars from rig identity bead labels.
-	// This is the path for rigs using `gt rig config set --global` (bead layer).
-	// We use native bd routing (no explicit BEADS_DIR) to avoid dolt database
-	// name mismatches that occur when bypassing the routing system.
-	if rigCfg != nil && rigCfg.Beads != nil && rigCfg.Beads.Prefix != "" {
+	labels := make(map[string]string)
+	if !localOnly && rigCfg != nil && rigCfg.Beads != nil && rigCfg.Beads.Prefix != "" {
 		rigBeadID := beads.RigBeadIDWithPrefix(rigCfg.Beads.Prefix, ctx.Rig)
-		bd := beads.New(ctx.TownRoot)
-		if issue, err := bd.Show(rigBeadID); err == nil {
-			labelMap := make(map[string]string, len(issue.Labels))
+		// Use native bd routing to avoid Dolt database name mismatches.
+		if issue, err := beads.New(ctx.TownRoot).Show(rigBeadID); err == nil {
 			for _, label := range issue.Labels {
-				if idx := strings.IndexByte(label, ':'); idx > 0 {
-					labelMap[label[:idx]] = label[idx+1:]
-				}
-			}
-			for _, key := range []string{"integration_branch_refinery_enabled", "integration_branch_auto_land", "run_tests", "delete_merged_branches", "setup_command", "typecheck_command", "lint_command", "test_command", "build_command", "merge_strategy", "require_review"} {
-				if val := labelMap[key]; val != "" {
-					vars = append(vars, fmt.Sprintf("%s=%s", key, val))
+				if key, value, ok := strings.Cut(label, ":"); ok {
+					labels[key] = value
 				}
 			}
 		}
 	}
+
+	add := func(key, value string) {
+		if value != "" {
+			vars = append(vars, key+"="+value)
+		}
+	}
+	addBool := func(key string, local *bool, effective bool) {
+		if !localOnly && local == nil {
+			add(key, labels[key])
+			return
+		}
+		add(key, strconv.FormatBool(effective))
+	}
+	addCommand := func(key, value string) {
+		// An edit, including clearing a detected command, takes precedence.
+		// With no queue, both the value and the original default are empty.
+		if global, ok := labels[key]; ok && value == detected[key] {
+			value = global
+		}
+		add(key, value)
+	}
+	addBool("integration_branch_refinery_enabled", mq.IntegrationBranchRefineryEnabled, mq.IsRefineryIntegrationEnabled())
+	addBool("integration_branch_auto_land", mq.IntegrationBranchAutoLand, mq.IsIntegrationBranchAutoLandEnabled())
+	addBool("run_tests", mq.RunTests, mq.IsRunTestsEnabled())
+	add("setup_command", cmp.Or(mq.SetupCommand, labels["setup_command"]))
+	add("typecheck_command", cmp.Or(mq.TypecheckCommand, labels["typecheck_command"]))
+	addCommand("lint_command", mq.LintCommand)
+	addCommand("test_command", mq.TestCommand)
+	addCommand("build_command", mq.BuildCommand)
+	addBool("delete_merged_branches", mq.DeleteMergedBranches, mq.IsDeleteMergedBranchesEnabled())
+	if localOnly || mq.JudgmentEnabled != nil {
+		add("judgment_enabled", strconv.FormatBool(mq.IsJudgmentEnabled()))
+	}
+	if localOnly || mq.ReviewDepth != "" {
+		add("review_depth", mq.GetReviewDepth())
+	}
+	add("merge_strategy", cmp.Or(mq.MergeStrategy, labels["merge_strategy"]))
+	addBool("require_review", mq.RequireReview, mq.IsRequireReviewEnabled())
 	return vars
 }
 
