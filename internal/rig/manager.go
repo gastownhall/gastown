@@ -550,6 +550,9 @@ func (m *Manager) AddRig(opts AddRigOptions) (*Rig, error) {
 		}
 	}
 
+	// Sparse checkout can hide the repository's settings from the working tree.
+	_, repoSettingsErr := os.Lstat(filepath.Join(mayorRigPath, config.RepoSettingsPath))
+
 	// Set up sparse checkout on mayor clone if requested
 	if len(opts.SparseCheckout) > 0 {
 		if err := git.InitSparseCheckout(mayorRigPath, opts.SparseCheckout); err != nil {
@@ -865,11 +868,13 @@ Use crew for your own workspace. Polecats are for batch work dispatch.
 		return nil, fmt.Errorf("creating settings dir: %w", err)
 	}
 
-	// Note: we intentionally do NOT seed local rig settings from
-	// .gastown/settings.json here. Repo settings are merged at runtime
-	// by loadRigCommandVars (repo defaults → local overrides → --var flags).
-	// Seeding at rig-add time would fork the config, silently shadowing
-	// any future repo-side updates.
+	// Local commands override repository settings at runtime. Don't shadow
+	// .gastown/settings.json or its future updates with generated defaults.
+	if os.IsNotExist(repoSettingsErr) {
+		if err := generateRigSettings(rigPath, mayorRigPath); err != nil {
+			fmt.Fprintf(os.Stderr, "  Warning: Could not generate rig settings: %v\n", err)
+		}
+	}
 
 	// Create rig-level agent beads (witness, refinery) in rig beads.
 	// Town-level agents (mayor, deacon) are created by gt install in town beads.

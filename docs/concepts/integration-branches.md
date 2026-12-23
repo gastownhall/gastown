@@ -516,7 +516,27 @@ Commands run in this order (any can be empty = skip):
 
 ### Example Configurations
 
-**Go project** (all commands empty by default — configure per-rig):
+When creating a rig, `gt rig add` looks for Go, Node, Rust, Python and Ruby
+markers in the repository root and its immediate subdirectories. It skips
+symlinks and only uses subdirectories matching `^[A-Za-z0-9_][A-Za-z0-9_.-]*$`
+in shell commands. It combines commands for multiple stacks and uses Node
+lockfiles to select npm, pnpm, Yarn or Bun. It skips generation if the rig
+already has settings, the repo has `.gastown/settings.json`, or no supported
+markers are found.
+
+Review the generated `merge_queue` commands in `<rig>/settings/config.json`
+before running a workflow. Edit or clear commands that don't apply to your
+project. The add step doesn't run them.
+
+The `detected_commands` field records the original defaults. Edit
+`merge_queue` and leave that record in place. The refinery uses
+`gt rig config set --global` values for unchanged defaults and unspecified
+policies. Changing a generated command overrides the global value. Clearing
+or removing it skips the step. Restoring its original value makes it a
+default again. Existing local queues without `detected_commands` continue
+to use only their local settings and built-in defaults.
+
+**Go project** (generated `merge_queue` excerpt for `go.mod`):
 ```json
 {
   "merge_queue": {

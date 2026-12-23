@@ -214,6 +214,60 @@ func TestBuildRefineryPatrolVars_NilMergeQueue(t *testing.T) {
 	}
 }
 
+func TestBuildRefineryPatrolVars_CommandPrecedence(t *testing.T) {
+	root := t.TempDir()
+	rigPath := filepath.Join(root, "project")
+	if err := os.MkdirAll(filepath.Join(rigPath, "settings"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(rigPath, "config.json"), []byte(`{"beads":{"prefix":"pr"}}`), 0644); err != nil {
+		t.Fatal(err)
+	}
+	const globals = `[{"labels":["require_review:true","run_tests:false","integration_branch_auto_land:true",
+		"merge_strategy:pr","setup_command:uv sync","test_command:make verify","lint_command:make lint","build_command:make package"]}]`
+	ctx := RoleContext{TownRoot: root, Rig: "project"}
+
+	const detected = `{"test_command":"pytest","lint_command":"ruff check .","build_command":"python -m build"}`
+	const generated = `{"detected_commands":` + detected + `,"merge_queue":` + detected + `}`
+	for _, tc := range []struct {
+		name, labels, settings string
+		want                   map[string]string
+	}{
+		{"existing queue", globals, `{"merge_queue":{"test_command":"make local","lint_command":"","merge_strategy":"pr"}}`,
+			map[string]string{"run_tests": "true", "integration_branch_auto_land": "false", "require_review": "false",
+				"test_command": "make local", "lint_command": "", "build_command": "", "setup_command": "", "merge_strategy": "pr"}},
+		{"existing matching commands", globals, `{"merge_queue":` + detected + `}`,
+			map[string]string{"test_command": "pytest", "run_tests": "true", "setup_command": ""}},
+		{"generated defaults", globals, generated,
+			map[string]string{"test_command": "make verify", "lint_command": "make lint", "build_command": "make package",
+				"run_tests": "false", "require_review": "true", "merge_strategy": "pr", "setup_command": "uv sync"}},
+		{"empty global command", `[{"labels":["lint_command:"]}]`, generated,
+			map[string]string{"lint_command": "", "test_command": "pytest", "run_tests": ""}},
+		{"edited and cleared", globals, `{"detected_commands":` + detected + `,"merge_queue":{
+			"test_command":"pytest -q","lint_command":"","run_tests":true,"require_review":false}}`,
+			map[string]string{"test_command": "pytest -q", "lint_command": "", "build_command": "", "run_tests": "true", "require_review": "false"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			bin := t.TempDir()
+			writeFakeBD(t, bin, tc.labels)
+			t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+			if err := os.WriteFile(config.RigSettingsPath(rigPath), []byte(tc.settings), 0644); err != nil {
+				t.Fatal(err)
+			}
+			got := make(map[string]string)
+			for _, v := range buildRefineryPatrolVars(ctx) {
+				key, value, _ := strings.Cut(v, "=")
+				got[key] = value
+			}
+			for key, want := range tc.want {
+				if value, ok := got[key]; value != want || ok != (want != "") {
+					t.Errorf("%s = %q (present=%t), want %q", key, value, ok, want)
+				}
+			}
+		})
+	}
+}
+
 func TestBuildRefineryPatrolVars_FullConfig(t *testing.T) {
 	tmpDir := t.TempDir()
 	rigDir := filepath.Join(tmpDir, "testrig")
