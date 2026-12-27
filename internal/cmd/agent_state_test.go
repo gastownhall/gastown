@@ -314,3 +314,38 @@ func TestParseAgentBeadLabels(t *testing.T) {
 		})
 	}
 }
+
+// TestSplitJoinAgentLabelsKeepsGasTownLabels guards the refinery bug where a
+// state update (idle/backoff) dropped gt:agent because gt:agent and gt:keep
+// both parsed to the state key "gt" and one overwrote the other.
+func TestSplitJoinAgentLabelsKeepsGasTownLabels(t *testing.T) {
+	all := []string{"gt:agent", "gt:keep", "role_type", "idle:2", "backoff:1m"}
+
+	preserved, state := splitAgentLabels(all)
+	state["idle"] = "3"
+	got := joinAgentLabels(preserved, state)
+
+	want := map[string]bool{"gt:agent": true, "gt:keep": true, "role_type": true, "idle:3": true, "backoff:1m": true}
+	if len(got) != len(want) {
+		t.Fatalf("got %v, want exactly %d labels %v", got, len(want), want)
+	}
+	for _, l := range got {
+		if !want[l] {
+			t.Errorf("unexpected label %q in %v", l, got)
+		}
+		delete(want, l)
+	}
+	for l := range want {
+		t.Errorf("label %q was dropped", l)
+	}
+}
+
+func TestSplitAgentLabelsGasTownLabelsAreNotState(t *testing.T) {
+	_, state := splitAgentLabels([]string{"gt:agent", "gt:keep", "idle:1"})
+	if _, ok := state["gt"]; ok {
+		t.Errorf("gt:* labels must not be parsed as state, got %v", state)
+	}
+	if state["idle"] != "1" {
+		t.Errorf("idle state lost: %v", state)
+	}
+}
