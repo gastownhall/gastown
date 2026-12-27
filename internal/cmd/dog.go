@@ -680,6 +680,19 @@ func runDogDone(cmd *cobra.Command, args []string) error {
 	// regardless of current work state.
 	closePluginMails(name)
 
+	// Same for the formula molecule: close it even if the dog is already idle,
+	// so a run whose work was cleared elsewhere does not stay hooked. Best
+	// effort: a bd failure must not keep the dog from returning to the kennel.
+	if townRoot, err := workspace.FindFromCwd(); err == nil && townRoot != "" {
+		closed, err := closeDogMolecules(townRoot, name)
+		if err != nil {
+			style.PrintWarning("closing molecules for dog %s: %v", name, err)
+		}
+		if closed > 0 {
+			fmt.Printf("  Closed %d molecule(s) left hooked\n", closed)
+		}
+	}
+
 	if d.State == dog.StateIdle && d.Work == "" {
 		fmt.Printf("Dog %s is already idle with no work\n", name)
 		return nil
