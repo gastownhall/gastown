@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -149,17 +150,13 @@ func queryAgentState(agentBead, beadsDir string) error {
 // modifyAgentState modifies labels on an agent bead.
 // Uses read-modify-write pattern: read current labels, apply changes, write back all.
 func modifyAgentState(agentBead, beadsDir string, hasIncr bool) error {
-	// Read current labels
-	labels, err := getAgentLabels(agentBead, beadsDir)
-	if err != nil {
-		return err
-	}
-
-	// Also get non-state labels (ones without : separator) to preserve them
+	// Read all current labels once: state labels (idle:3, backoff:2m) are
+	// edited, everything else is preserved as-is.
 	allLabels, err := getAllAgentLabels(agentBead, beadsDir)
 	if err != nil {
 		return err
 	}
+	preserved, labels := splitAgentLabels(allLabels)
 
 	// Apply increment operation
 	if hasIncr {
@@ -186,20 +183,7 @@ func modifyAgentState(agentBead, beadsDir string, hasIncr bool) error {
 		delete(labels, delKey)
 	}
 
-	// Build final label list: non-state labels + state labels (key:value format)
-	var finalLabels []string
-
-	// First, keep non-state labels (those without : separator)
-	for _, label := range allLabels {
-		if !strings.Contains(label, ":") {
-			finalLabels = append(finalLabels, label)
-		}
-	}
-
-	// Add state labels from modified map
-	for key, value := range labels {
-		finalLabels = append(finalLabels, key+":"+value)
-	}
+	finalLabels := joinAgentLabels(preserved, labels)
 
 	// Build update command with --set-labels to replace all
 	args := []string{"update", agentBead}
@@ -233,6 +217,46 @@ func modifyAgentState(agentBead, beadsDir string, hasIncr bool) error {
 	return nil
 }
 
+// isStateLabel reports whether a label is operational state (key:value, e.g.
+// idle:3 or backoff:2m) rather than a label to preserve untouched.
+//
+// Gas Town's own structural labels (gt:agent, gt:keep, gt:role, ...) also
+// contain a colon but are not state. Treating them as state collapsed every
+// gt:* label onto the single key "gt", so a state update kept one of them and
+// silently dropped the rest (e.g. gt:agent), which broke agent-bead lookups.
+func isStateLabel(label string) bool {
+	return strings.Contains(label, ":") && !strings.HasPrefix(label, "gt:")
+}
+
+// splitAgentLabels separates an agent bead's labels into labels to preserve
+// as-is and operational state labels parsed into a key -> value map.
+func splitAgentLabels(allLabels []string) (preserved []string, state map[string]string) {
+	state = make(map[string]string)
+	for _, label := range allLabels {
+		if !isStateLabel(label) {
+			preserved = append(preserved, label)
+			continue
+		}
+		parts := strings.SplitN(label, ":", 2)
+		state[parts[0]] = parts[1]
+	}
+	return preserved, state
+}
+
+// joinAgentLabels rebuilds the full label list from preserved labels and state.
+func joinAgentLabels(preserved []string, state map[string]string) []string {
+	final := append([]string(nil), preserved...)
+	keys := make([]string, 0, len(state))
+	for k := range state {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		final = append(final, k+":"+state[k])
+	}
+	return final
+}
+
 // getAgentLabels retrieves state labels from an agent bead.
 // Returns only labels in key:value format, parsed into a map.
 // State labels are those with a : separator (e.g., idle:3, backoff:2m).
@@ -242,14 +266,7 @@ func getAgentLabels(agentBead, beadsDir string) (map[string]string, error) {
 		return nil, err
 	}
 
-	// Parse state labels (those with : separator) into key:value map
-	labels := make(map[string]string)
-	for _, label := range allLabels {
-		parts := strings.SplitN(label, ":", 2)
-		if len(parts) == 2 {
-			labels[parts[0]] = parts[1]
-		}
-	}
+	_, labels := splitAgentLabels(allLabels)
 
 	return labels, nil
 }
